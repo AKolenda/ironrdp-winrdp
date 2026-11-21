@@ -537,6 +537,7 @@ impl ActiveStage {
         // The x224 processor encodes ShareDataPdu with the server's (possibly new) share_id.
         self.x224_processor.set_share_id(share_id);
         self.enable_server_pointer = enable_server_pointer;
+        self.graphics_output_reset = None;
 
         true
     }
