@@ -209,9 +209,10 @@ pub fn decode_with_prefix(wire: &mut [u8]) -> Result<(PacketPrefixByte, &[u8]), 
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     #[cfg(not(feature = "std"))]
     use alloc::vec;
+
+    use super::*;
 
     #[test]
     fn prefix_byte_encode_decode() {
