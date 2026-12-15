@@ -410,3 +410,26 @@ fn fastpath_sync_event_with_undefined_flag_bits_decodes_and_retains_them() {
         buffer
     );
 }
+
+// oracle: MS-RDPBCGR 2.2.8.1.2.2.1 specifies this four-event Pause
+// sequence, including EXTENDED1 on both Control events.
+#[test]
+fn pause_and_toggle_sync_do_not_release_real_control() {
+    let mut db = Database::new();
+    let ctrl = Scancode::from_u8(false, 0x1D);
+    let toggles = SynchronizeFlags::CAPS_LOCK | SynchronizeFlags::NUM_LOCK;
+    let _ = db.apply([Operation::KeyPressed(ctrl)]);
+    let packets = db.apply([Operation::Pause, Operation::Synchronize(toggles)]);
+    assert_eq!(
+        packets.as_slice(),
+        &[
+            FastPathInputEvent::KeyboardEvent(KeyboardFlags::EXTENDED1, 0x1D),
+            FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x45),
+            FastPathInputEvent::KeyboardEvent(KeyboardFlags::EXTENDED1 | KeyboardFlags::RELEASE, 0x1D),
+            FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x45),
+            FastPathInputEvent::SyncEvent(toggles),
+        ]
+    );
+    assert!(db.is_key_pressed(ctrl));
+    assert!(!db.is_key_pressed(Scancode::from_u8(false, 0x45)));
+}

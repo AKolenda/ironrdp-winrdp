@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use bitvec::BitArr;
 use bitvec::array::BitArray;
-use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
+use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags, SynchronizeFlags};
 use ironrdp_pdu::input::mouse::PointerFlags;
 use ironrdp_pdu::input::mouse_x::PointerXFlags;
 use ironrdp_pdu::input::{MousePdu, MouseXPdu};
@@ -148,6 +148,10 @@ pub enum Operation {
     WheelRotations(WheelRotations),
     KeyPressed(Scancode),
     KeyReleased(Scancode),
+    /// A full Pause key press and release (MS-RDPBCGR 2.2.8.1.2.2.1).
+    Pause,
+    /// Set the lock keys to their local state after a focus or connection change.
+    Synchronize(SynchronizeFlags),
     UnicodeKeyPressed(char),
     UnicodeKeyReleased(char),
 }
@@ -290,6 +294,17 @@ impl Database {
                     x_position: self.mouse_position.x,
                     y_position: self.mouse_position.y,
                 })),
+                Operation::Pause => {
+                    // The E1 prefix distinguishes Pause from the real Control
+                    // and Num Lock keys. Do not change their held state.
+                    events.extend([
+                        FastPathInputEvent::KeyboardEvent(KeyboardFlags::EXTENDED1, 0x1D),
+                        FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x45),
+                        FastPathInputEvent::KeyboardEvent(KeyboardFlags::EXTENDED1 | KeyboardFlags::RELEASE, 0x1D),
+                        FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x45),
+                    ]);
+                }
+                Operation::Synchronize(flags) => events.push(FastPathInputEvent::SyncEvent(flags)),
                 Operation::KeyPressed(scancode) => {
                     let was_pressed = self.keyboard.replace(scancode.as_idx(), true);
 
@@ -419,8 +434,6 @@ impl Database {
 
 /// Returns the RDP input event to send in order to synchronize lock keys.
 pub fn synchronize_event(scroll_lock: bool, num_lock: bool, caps_lock: bool, kana_lock: bool) -> FastPathInputEvent {
-    use ironrdp_pdu::input::fast_path::SynchronizeFlags;
-
     let mut flags = SynchronizeFlags::empty();
 
     if scroll_lock {
