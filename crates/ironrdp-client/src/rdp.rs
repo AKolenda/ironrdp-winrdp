@@ -5736,7 +5736,10 @@ async fn active_session(
                         {
                             break 'outer GracefulDisconnectReason::UserInitiated;
                         }
-                        Err(error) if is_transport_read_error(&error) => {
+                        // After ShutdownRequest the clean transport endings were
+                        // handled above. Surface partial PDUs and other failures
+                        // directly, outside the reconnect/teardown race handling.
+                        Err(error) if !graceful_shutdown_sent && is_transport_read_error(&error) => {
                             return Ok(RdpControlFlow::TransportFailure(
                                 ironrdp_session::custom_err!("read frame", error),
                             ));
