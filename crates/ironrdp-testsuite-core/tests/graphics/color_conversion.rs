@@ -11,21 +11,36 @@ fn to_64x64_ycbcr() {
     to_64x64_ycbcr_tile(&input, 1, 1, 4, PixelFormat::ABgr32, &mut y, &mut cb, &mut cr).unwrap();
 }
 
-#[ignore]
+// oracle: spec MS-RDPRFX §3.1.8.1.3, Figure 5, with 11.5 fixed-point
+// output. The XRGB example in §4.2.4.4 has already been quantized and
+// clipped, so encoding it cannot recover the earlier reconstructed planes.
 #[test]
 fn rgb_to_ycbcr_converts_large_buffer() {
     let xrgb = XRGB_BUFFER.as_ref();
-    let expected = YCbCrBuffer {
-        y: YCBCR_BUFFER_Y.as_ref(),
-        cb: YCBCR_BUFFER_CB.as_ref(),
-        cr: YCBCR_BUFFER_CR.as_ref(),
-    };
-
     let mut y = [0; 4096];
     let mut cb = [0; 4096];
     let mut cr = [0; 4096];
     to_64x64_ycbcr_tile(xrgb, 64, 64, 64 * 4, PixelFormat::XRgb32, &mut y, &mut cb, &mut cr).unwrap();
-    assert_eq!(expected.y, y.as_slice());
+    for (i, pixel) in xrgb.chunks_exact(4).enumerate() {
+        let r = i64::from(pixel[1]);
+        let g = i64::from(pixel[2]);
+        let b = i64::from(pixel[3]);
+        // Use the published decimal coefficients exactly, in millionths.
+        // Truncating each coefficient to 15 fractional bits in the SIMD
+        // path costs < 3 * 255 * 32 / 32768, or one 11.5 unit after rounding.
+        let reference = [
+            299_000 * r + 587_000 * g + 114_000 * b - 128_000_000,
+            -168_935 * r - 331_665 * g + 500_590 * b,
+            499_813 * r - 418_531 * g - 81_282 * b,
+        ]
+        .map(|component| (component * 32).div_euclid(1_000_000));
+        for (actual, expected) in [y[i], cb[i], cr[i]].into_iter().zip(reference) {
+            assert!(
+                i64::from(actual).abs_diff(expected) <= 1,
+                "pixel {i}: {actual} vs {expected}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -42,7 +57,9 @@ fn ycbcr_to_rgb_converts_one_element_buffer() {
     assert_eq!(expected.as_ref(), actual.as_slice());
 }
 
-#[ignore]
+// oracle: spec MS-RDPRFX §4.2.4.4. The example stores XRGB, with an
+// unused high byte. The decoder returns ARGB with opaque alpha. Converting
+// fixed-point components to bytes can differ by one rounding step.
 #[test]
 fn ycbcr_to_rgb_converts_large_buffer() {
     let ycbcr = YCbCrBuffer {
@@ -54,7 +71,15 @@ fn ycbcr_to_rgb_converts_large_buffer() {
 
     let mut output = vec![0; 4 * 64 * 64];
     ycbcr_to_argb(ycbcr, output.as_mut()).unwrap();
-    assert_eq!(expected, output.as_slice());
+    for (i, (argb, xrgb)) in output.chunks_exact(4).zip(expected.chunks_exact(4)).enumerate() {
+        assert_eq!(argb[0], 255, "alpha at pixel {i}");
+        for channel in 1..4 {
+            assert!(
+                argb[channel].abs_diff(xrgb[channel]) <= 1,
+                "pixel {i}, channel {channel}"
+            );
+        }
+    }
 }
 
 // 4.2.4.3.3.7
