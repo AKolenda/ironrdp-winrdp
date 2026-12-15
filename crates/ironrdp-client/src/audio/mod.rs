@@ -7,7 +7,7 @@
 //! [MS-RDPEA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/bea2d5cf-e3b9-4419-92e5-0e074ff9bc5b
 //! [MS-RDPEAI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeai/2eb8be0c-4f17-418b-9911-edb8d2ffcde5
 
-mod capture;
+pub(crate) mod capture;
 
 use core::time::Duration;
 use std::borrow::Cow;
@@ -46,7 +46,7 @@ pub struct AudioConfig {
 }
 
 impl AudioConfig {
-    fn playback(&self) -> PlaybackConfig {
+    pub(crate) fn playback(&self) -> PlaybackConfig {
         let mut config = PlaybackConfig::default();
         if let Some(device) = &self.output_device {
             config.device = DeviceSelector::parse(device);
@@ -57,7 +57,7 @@ impl AudioConfig {
         config
     }
 
-    fn capture(&self) -> CaptureConfig {
+    pub(crate) fn capture(&self) -> CaptureConfig {
         CaptureConfig {
             device: self
                 .input_device

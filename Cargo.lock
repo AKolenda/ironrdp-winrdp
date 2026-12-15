@@ -2892,6 +2892,7 @@ dependencies = [
  "ironrdp-rail",
  "ironrdp-rdcleanpath",
  "ironrdp-rdpadrv",
+ "ironrdp-rdpaudio",
  "ironrdp-rdpdr",
  "ironrdp-rdpdr-native",
  "ironrdp-rdpeai",
@@ -3175,6 +3176,7 @@ dependencies = [
  "ironrdp-pdu",
  "ironrdp-rail",
  "ironrdp-rdpadrv",
+ "ironrdp-rdpaudio",
  "ironrdp-rdpdr",
  "ironrdp-rdpear",
  "ironrdp-rdpeci",
@@ -3335,6 +3337,18 @@ dependencies = [
  "ironrdp-core 0.3.1",
  "ironrdp-dvc",
  "ironrdp-pdu",
+ "tracing",
+]
+
+[[package]]
+name = "ironrdp-rdpaudio"
+version = "0.1.0"
+dependencies = [
+ "ironrdp-core 0.3.1",
+ "ironrdp-dvc",
+ "ironrdp-pdu",
+ "ironrdp-rdpeai",
+ "ironrdp-rdpsnd",
  "tracing",
 ]
 
@@ -3657,6 +3671,7 @@ dependencies = [
  "cpal",
  "ironrdp-core 0.3.1",
  "ironrdp-error 0.2.1",
+ "ironrdp-rdpaudio",
  "ironrdp-rdpeai",
  "ironrdp-rdpsnd",
  "opus2",
@@ -3846,6 +3861,7 @@ dependencies = [
  "ironrdp-rail",
  "ironrdp-rdcleanpath",
  "ironrdp-rdpadrv",
+ "ironrdp-rdpaudio",
  "ironrdp-rdpdr",
  "ironrdp-rdpeai",
  "ironrdp-rdpear",
@@ -3917,6 +3933,7 @@ dependencies = [
  "ironrdp-propertyset",
  "ironrdp-rail",
  "ironrdp-rdpadrv",
+ "ironrdp-rdpaudio",
  "ironrdp-rdpdr",
  "ironrdp-rdpdr-native",
  "ironrdp-rdpeai",

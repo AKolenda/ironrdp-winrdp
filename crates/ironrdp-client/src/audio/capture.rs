@@ -6,12 +6,13 @@ use std::sync::{Arc, mpsc};
 
 use ironrdp_dvc::{DvcClientProcessor, DvcMessage, DvcProcessor};
 use ironrdp_pdu::pdu_other_err;
-use ironrdp_rdpeai::client::{PduResult, RdpeaiCaptureHandler, RdpeaiClient};
+use ironrdp_rdpeai::client::{BatchUplink, PduResult, RdpeaiCaptureHandler, RdpeaiClient};
 use ironrdp_rdpsnd_native::CaptureStopSignal;
 
 use super::AudioInputQueue;
 
-pub(super) struct CaptureChannel {
+pub(crate) struct CaptureChannel {
+    name: &'static str,
     // Only the DVC owns this strong reference. Closing it invalidates every
     // pending sample and reply, even if the driver is still opening a device.
     lifetime: Option<Arc<()>>,
@@ -26,11 +27,23 @@ impl CaptureChannel {
         handler: Box<dyn RdpeaiCaptureHandler>,
         stop: CaptureStopSignal,
     ) -> std::io::Result<Self> {
+        Self::with_processor(ironrdp_rdpeai::CHANNEL_NAME, channel_id, queue, stop, |uplink| {
+            RdpeaiClient::with_batch_uplink(handler, uplink).with_ordered_replies()
+        })
+    }
+
+    // Both microphone protocols deliver their control replies through the ordered uplink.
+    // Keep device selection, opening and teardown off the transport thread for every channel.
+    pub(crate) fn with_processor<C: DvcClientProcessor + 'static>(
+        name: &'static str,
+        channel_id: u32,
+        queue: Arc<AudioInputQueue>,
+        stop: CaptureStopSignal,
+        create: impl FnOnce(BatchUplink) -> C,
+    ) -> std::io::Result<Self> {
         let lifetime = Arc::new(());
         let token = Arc::downgrade(&lifetime);
-        let mut client =
-            RdpeaiClient::with_batch_uplink(handler, Box::new(move |kind, batch| queue.push(&token, kind, batch)))
-                .with_ordered_replies();
+        let mut client = create(Box::new(move |kind, batch| queue.push(&token, kind, batch)));
         let (requests, receiver) = mpsc::sync_channel::<Vec<u8>>(8);
         let stopped = stop.clone();
         std::thread::Builder::new()
@@ -52,6 +65,7 @@ impl CaptureChannel {
                 client.close(channel_id);
             })?;
         Ok(Self {
+            name,
             lifetime: Some(lifetime),
             requests: Some(requests),
             stop,
@@ -75,7 +89,7 @@ ironrdp_core::impl_as_any!(CaptureChannel);
 
 impl DvcProcessor for CaptureChannel {
     fn channel_name(&self) -> &str {
-        ironrdp_rdpeai::CHANNEL_NAME
+        self.name
     }
 
     fn max_message_size(&self) -> Option<usize> {

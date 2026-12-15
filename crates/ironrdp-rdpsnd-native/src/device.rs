@@ -36,7 +36,7 @@ pub(crate) fn open_stream<T, E>(
 }
 
 /// Direction of an audio device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Direction {
     Output,
     Input,

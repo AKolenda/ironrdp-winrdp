@@ -5,7 +5,7 @@ use core::time::Duration;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle, Thread};
 
-use cpal::traits::{DeviceTrait as _, StreamTrait as _};
+use cpal::traits::{DeviceTrait as _, StreamTrait};
 use cpal::{Stream, StreamConfig};
 use ironrdp_rdpeai::client::{AudioPacketSink, PduResult, RdpeaiCaptureHandler};
 use ironrdp_rdpeai::pdu::{MAX_DATA_PACKET_SIZE, OpenReplyPdu, pcm_format};
@@ -41,16 +41,20 @@ pub struct CaptureConfig {
 
 /// CPAL-backed MS-RDPEAI capture handler.
 ///
-/// The device records in the requested format when possible. A fixed-rate multichannel
-/// microphone can also feed the negotiated stream by conversion. The capture packet size stays
-/// fixed at the value established by Open. Format changes replace the converter and encoder
-/// in place, even when the rate or channel count changes.
+/// The device records in the requested format when possible.
+/// A fixed-rate multichannel microphone can also feed the negotiated stream by conversion.
+/// The capture packet size stays fixed at the value established by Open.
+/// Format changes replace the converter and encoder in place, even when the rate or channel count changes.
+/// The Open packet must hold a whole number of 16-bit frames in the new layout.
+/// Otherwise the backend rejects the change and the channel stops capture.
 pub struct RdpeaiCaptureBackend {
     config: CaptureConfig,
     formats: Vec<AudioFormat>,
     stream_handle: Option<JoinHandle<()>>,
     stream_ended: Arc<AtomicBool>,
     stop_requested: CaptureStopSignal,
+    /// The device layout suggested by Open, independent of the current wire format.
+    open_capture_format: Option<AudioFormat>,
     /// Shared packet buffer and conversion state for the capture callback thread.
     sink_state: Arc<Mutex<Option<SinkState>>>,
 }
@@ -58,7 +62,8 @@ pub struct RdpeaiCaptureBackend {
 struct SinkState {
     sink: AudioPacketSink,
     packet_size: usize,
-    /// Encoder for the negotiated format. `None` sends 16-bit PCM.
+    /// Encoder for the negotiated format.
+    /// `None` sends 16-bit PCM.
     encoder: Option<AudioEncoder>,
     pcm: Vec<i16>,
     source: StreamConfig,
@@ -111,6 +116,7 @@ impl RdpeaiCaptureBackend {
             stream_handle: None,
             stream_ended: Arc::new(AtomicBool::new(false)),
             stop_requested: CaptureStopSignal::new(),
+            open_capture_format: None,
             sink_state: Arc::new(Mutex::new(None)),
         }
     }
@@ -120,6 +126,39 @@ impl RdpeaiCaptureBackend {
     /// Once requested, this backend will not start capture again.
     pub fn stop_signal(&self) -> CaptureStopSignal {
         self.stop_requested.clone()
+    }
+
+    /// Captures from `device` from now on.
+    ///
+    /// Running capture restarts on the new device with the same format and keeps sending to the same sink.
+    /// When the new device cannot start, for instance because it cannot capture that format, capture goes back to
+    /// the previous device, and selecting the new device again retries it.
+    ///
+    /// Capture that is open but not running, because an earlier restart failed, starts on the new device.
+    // UNTESTED: the restart and the fallback; they need a capture device that starts and one that fails to.
+    pub fn select_device(&mut self, device: DeviceSelector) {
+        let running = self.stream_handle.is_some();
+        if self.config.device == device && running {
+            return;
+        }
+        debug!(%device, running, "Switching the audio input device");
+        let previous = core::mem::replace(&mut self.config.device, device);
+        // An open capture keeps its format until Close, whether or not its stream is running.
+        let Some(format) = self.open_capture_format.clone() else {
+            return;
+        };
+        let Err(error) = self.start_stream(&format) else {
+            return;
+        };
+        if !running {
+            warn!(%error, "Failed to start capture on the selected device");
+            return;
+        }
+        warn!(%error, device = %previous, "Failed to start capture on the selected device; going back to the previous one");
+        self.config.device = previous;
+        if let Err(error) = self.start_stream(&format) {
+            warn!(%error, "Failed to restart capture on the previous device");
+        }
     }
 
     /// Stop the worker thread without clearing an already-installed sink.
@@ -342,11 +381,13 @@ impl RdpeaiCaptureHandler for RdpeaiCaptureBackend {
         match self.start_stream(capture_format) {
             Ok(()) => {
                 debug!(?encode_format, "AUDIO_INPUT capture encoding");
+                self.open_capture_format = Some(capture_format.clone());
                 OpenReplyPdu::S_OK
             }
             Err(error) => {
                 warn!(%error, "AUDIO_INPUT capture open failed");
                 self.clear_sink();
+                self.open_capture_format = None;
                 OpenReplyPdu::E_FAIL
             }
         }
@@ -370,6 +411,7 @@ impl RdpeaiCaptureHandler for RdpeaiCaptureBackend {
     fn close(&mut self) {
         self.stop_worker();
         self.clear_sink();
+        self.open_capture_format = None;
     }
 }
 
@@ -425,7 +467,8 @@ fn is_extensible_pcm_subtype(format: &AudioFormat) -> bool {
 
 /// Split complete fixed-size capture packets out of `buffer`.
 ///
-/// Retained for callers that already have a byte buffer. The native callback holds PCM samples.
+/// Retained for callers that already have a byte buffer.
+/// The native callback holds PCM samples.
 #[doc(hidden)]
 pub fn take_capture_packets(buffer: &mut Vec<u8>, packet_size: usize) -> Vec<Vec<u8>> {
     if packet_size == 0 {
@@ -458,17 +501,9 @@ fn run_capture(
         let opened = device::open_device(selector, Direction::Input)
             .ok_or_else(|| format!("audio input device {selector} not found"))
             .and_then(|device| {
-                let stream = build_input_stream(&device, config, sink_state, &device_lost, stop_requested)?;
-                // UNTESTED: opening a real device can outlast cancellation or the
-                // startup deadline. A late open must never activate the microphone.
-                // Hold the device open in a test backend, cancel or time out,
-                // then let it return and verify that play() is never called.
-                if stop_requested.is_requested() || ended.load(Ordering::Acquire) {
-                    return Err("audio input was closed during startup".to_owned());
-                }
-                stream
-                    .play()
-                    .map_err(|error| format!("could not start the audio input stream: {error}"))?;
+                let stream = start_input_stream(ended, stop_requested, || {
+                    build_input_stream(&device, config, sink_state, &device_lost, stop_requested)
+                })?;
                 Ok((device::device_id(&device), stream))
             });
         let (device_id, stream) = match opened {
@@ -503,6 +538,22 @@ fn run_capture(
         drop(stream);
     }
     debug!("AUDIO_INPUT capture stream stopped");
+}
+
+fn start_input_stream<S: StreamTrait>(
+    ended: &AtomicBool,
+    stop_requested: &CaptureStopSignal,
+    open: impl FnOnce() -> Result<S, String>,
+) -> Result<S, String> {
+    let stream = open()?;
+    // Opening the device may block past a stop request or the startup deadline.
+    if stop_requested.is_requested() || ended.load(Ordering::Acquire) {
+        return Err("audio input was closed during startup".to_owned());
+    }
+    stream
+        .play()
+        .map_err(|error| format!("could not start the audio input stream: {error}"))?;
+    Ok(stream)
 }
 
 // Select once at stream creation. The callback reads the native slice in
@@ -670,6 +721,56 @@ mod tests {
         ready_tx.send(Err("device unavailable".to_owned())).unwrap();
 
         assert!(backend.wait_for_stream_start(ready_rx).is_err());
+    }
+
+    fn probe_start(while_opening: impl FnOnce(&AtomicBool, &CaptureStopSignal)) -> (Result<(), String>, usize) {
+        use core::cell::Cell;
+
+        struct Probe<'a>(&'a Cell<usize>);
+
+        impl StreamTrait for Probe<'_> {
+            fn play(&self) -> Result<(), cpal::PlayStreamError> {
+                self.0.set(self.0.get() + 1);
+                Ok(())
+            }
+
+            fn pause(&self) -> Result<(), cpal::PauseStreamError> {
+                unreachable!()
+            }
+        }
+
+        let ended = AtomicBool::new(false);
+        let stop = CaptureStopSignal::new();
+        let starts = Cell::new(0);
+        let result = start_input_stream(&ended, &stop, || {
+            while_opening(&ended, &stop);
+            Ok(Probe(&starts))
+        });
+        (result.map(drop), starts.get())
+    }
+
+    // oracle: mutant skipping play() would leave an accepted microphone silent.
+    #[test]
+    fn a_ready_capture_stream_starts_once() {
+        let (result, starts) = probe_start(|_, _| {});
+        result.unwrap();
+        assert_eq!(starts, 1);
+    }
+
+    // oracle: mutant checking the stop signal only before opening the microphone.
+    #[test]
+    fn a_stop_request_during_open_prevents_capture() {
+        let (result, starts) = probe_start(|_, stop| stop.request_stop());
+        assert!(result.is_err());
+        assert_eq!(starts, 0);
+    }
+
+    // oracle: mutant ignoring the ended flag after the caller timed out.
+    #[test]
+    fn ending_the_worker_during_open_prevents_capture() {
+        let (result, starts) = probe_start(|ended, _| ended.store(true, Ordering::Release));
+        assert!(result.is_err());
+        assert_eq!(starts, 0);
     }
 
     fn mono_packet_sink() -> (Mutex<Option<SinkState>>, mpsc::Receiver<Vec<u8>>) {
@@ -845,8 +946,8 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
-    // oracle: Open fixes the PCM payload size across callbacks. Data is
-    // little-endian, including negative values split across two callbacks.
+    // oracle: spec MS-RDPEAI §2.2.2.3 (Open) fixes the quantity of PCM data in each packet.
+    // A partial packet survives across callbacks and stops being delivered once capture closes.
     #[test]
     fn partial_callbacks_form_whole_packets_without_replaying_after_stop() {
         let (state, rx) = mono_packet_sink();
@@ -983,7 +1084,8 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
-    // oracle: spec MS-RDPEAI §3.2.5.3.1
+    // oracle: spec MS-RDPEAI §3.2.5.3.2 and §3.3.5.3.1.
+    // The server decodes in the old format until the client confirms the change.
     // The first stereo packet must follow confirmation even if the mono input callback is already running.
     #[test]
     fn format_confirmation_precedes_concurrent_capture() {
