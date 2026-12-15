@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ironrdp_core::{decode, impl_as_any};
-use ironrdp_dvc::{DvcClientProcessor, DvcMessage, DvcProcessor, encode_dvc_messages};
+use ironrdp_dvc::{DvcClientProcessor, DvcMessage, DvcMessageBatch, DvcProcessor};
 pub use ironrdp_pdu::PduResult;
 use ironrdp_pdu::{decode_err, encode_err, pdu_other_err};
 use ironrdp_rdpsnd::pdu::AudioFormat;
@@ -17,6 +17,19 @@ use crate::pdu::{DataPdu, FormatChangePdu, FormatsPdu, OpenPdu, OpenReplyPdu, Rd
 
 /// Callback used to push already-wrapped DRDYNVC SVC messages into the session loop.
 pub type DvcUplink = Box<dyn FnMut(u32, Vec<SvcMessage>) -> PduResult<()> + Send>;
+
+/// Distinguishes live samples from replies that must survive capture backpressure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UplinkKind {
+    /// One complete Data Incoming / Data pair, including any DVC fragments.
+    Samples,
+    /// Negotiation, Open or Format Change reply.
+    Control,
+}
+
+/// One ordered route for protocol replies and capture packets.
+pub type BatchUplink = Box<dyn FnMut(UplinkKind, DvcMessageBatch) -> PduResult<()> + Send>;
 
 /// Sink for one complete capture packet (raw audio bytes, no RDPEAI header).
 pub type AudioPacketSink = Box<dyn FnMut(Vec<u8>) + Send>;
@@ -99,7 +112,7 @@ enum State {
 /// Client processor for the `AUDIO_INPUT` dynamic virtual channel.
 pub struct RdpeaiClient {
     handler: Box<dyn RdpeaiCaptureHandler>,
-    uplink: Arc<Mutex<DvcUplink>>,
+    uplink: Arc<Mutex<BatchUplink>>,
     state: State,
     channel_id: Option<u32>,
     /// Negotiated format list (client reply order); Open/FormatChange indices refer here.
@@ -115,7 +128,16 @@ pub struct RdpeaiClient {
 
 impl RdpeaiClient {
     /// Create a client. `uplink` delivers continuous capture traffic after Open.
-    pub fn new(handler: Box<dyn RdpeaiCaptureHandler>, uplink: DvcUplink) -> Self {
+    pub fn new(handler: Box<dyn RdpeaiCaptureHandler>, mut uplink: DvcUplink) -> Self {
+        Self::with_batch_uplink(
+            handler,
+            Box::new(move |_, batch| uplink(batch.channel_id(), batch.into_messages())),
+        )
+    }
+
+    /// Creates a client whose uplink can distinguish real-time samples from
+    /// control replies and send the encoded batch without re-validating it.
+    pub fn with_batch_uplink(handler: Box<dyn RdpeaiCaptureHandler>, uplink: BatchUplink) -> Self {
         Self {
             handler,
             uplink: Arc::new(Mutex::new(uplink)),
@@ -164,7 +186,7 @@ impl RdpeaiClient {
                 Box::new(RdpeaiPdu::DataIncoming),
                 Box::new(RdpeaiPdu::Data(DataPdu::new(packet))),
             ];
-            let svc = match encode_dvc_messages(channel_id, messages, ChannelFlags::empty()) {
+            let svc = match DvcMessageBatch::encode(channel_id, messages, ChannelFlags::empty()) {
                 Ok(v) => v,
                 Err(error) => {
                     warn!(%error, "Failed to encode AUDIO_INPUT data PDUs");
@@ -178,7 +200,7 @@ impl RdpeaiClient {
                 }
                 return;
             };
-            match uplink(channel_id, svc) {
+            match uplink(UplinkKind::Samples, svc) {
                 Err(error) if !uplink_failed => {
                     warn!(%error, "Failed to uplink AUDIO_INPUT data");
                     uplink_failed = true;
@@ -396,12 +418,12 @@ impl RdpeaiClient {
     }
 }
 
-fn queue_messages(uplink: &Arc<Mutex<DvcUplink>>, channel_id: u32, messages: Vec<DvcMessage>) -> PduResult<()> {
-    let svc = encode_dvc_messages(channel_id, messages, ChannelFlags::empty()).map_err(|e| encode_err!(e))?;
+fn queue_messages(uplink: &Arc<Mutex<BatchUplink>>, channel_id: u32, messages: Vec<DvcMessage>) -> PduResult<()> {
+    let svc = DvcMessageBatch::encode(channel_id, messages, ChannelFlags::empty()).map_err(|e| encode_err!(e))?;
     let mut uplink = uplink
         .lock()
         .map_err(|_| pdu_other_err!("AUDIO_INPUT uplink lock poisoned"))?;
-    uplink(channel_id, svc)
+    uplink(UplinkKind::Control, svc)
 }
 
 impl_as_any!(RdpeaiClient);

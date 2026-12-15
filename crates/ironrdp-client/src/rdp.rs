@@ -40,7 +40,6 @@ use ironrdp_pdu::input::mouse_rel::{MouseRelPdu, PointerRelFlags};
 #[cfg(any(
     feature = "dvc-pipe-proxy",
     all(windows, feature = "dvc-com-plugin"),
-    feature = "sound",
     all(windows, feature = "webauthn")
 ))]
 use ironrdp_pdu::pdu_other_err;
@@ -863,6 +862,8 @@ impl SessionStatus {
 #[derive(Clone, Debug)]
 pub struct RdpInputSender {
     input_sender: mpsc::Sender<RdpInputEvent>,
+    #[cfg(feature = "sound")]
+    audio_input: Arc<crate::audio::AudioInputQueue>,
     /// Unbounded queue for ordered protocol events that must not be dropped (clipboard, USB, PnP, Remote Assistance).
     #[cfg_attr(
         not(any(
@@ -911,6 +912,8 @@ impl RdpInputSender {
         (
             Self {
                 input_sender,
+                #[cfg(feature = "sound")]
+                audio_input: Arc::default(),
                 clipboard_sender,
                 close_sender,
                 graceful_close_sender,
@@ -1265,6 +1268,14 @@ impl ResizeQueue {
     }
 
     fn mark_in_flight(&mut self, request: ResizeRequest, desktop_size: (u16, u16)) {
+        // A single-monitor scale or physical-size update may not cause any
+        // pixel change. Waiting for a reset here would block the next actual
+        // resize until the fallback timeout. Keep multi-monitor changes in
+        // flight even when their outer dimensions happen to be unchanged.
+        if self.is_metadata_only(&request, desktop_size) {
+            self.confirmed_layout = None;
+            return;
+        }
         self.in_flight = Some(InFlightResize {
             request,
             deadline: tokio::time::Instant::now() + DISPLAY_CONTROL_READY_TIMEOUT,
@@ -1473,7 +1484,8 @@ impl RdpClient {
     /// Enables automatic reconnection after an active-session interruption.
     ///
     /// A reconnect is attempted only when the server has supplied an auto-reconnect cookie.
-    /// A value of zero disables retries.
+    /// A value of zero disables retries. Pause new input before confirming a retry:
+    /// queued events for the interrupted session are discarded on confirmation.
     #[must_use]
     pub fn with_auto_reconnect(mut self, maximum_attempts: u32) -> Self {
         self.auto_reconnect_maximum_attempts = Some(maximum_attempts);
@@ -2001,7 +2013,7 @@ impl RdpClient {
                 input_keepalive_interval,
                 &mut auto_reconnect_cookie,
                 &mut reconnect_attempt,
-                &self.input_event_sender.session_status,
+                &self.input_event_sender,
                 #[cfg(feature = "telemetry")]
                 connection_started,
             ))
@@ -2150,6 +2162,9 @@ impl RdpClient {
         reconnect_attempt: &mut u32,
         cookie: Option<&ServerAutoReconnect>,
     ) -> bool {
+        if *self.graceful_close_receiver.borrow() || *self.close_receiver.borrow() {
+            return false;
+        }
         let Some(policy) = policy else {
             return false;
         };
@@ -2184,12 +2199,25 @@ impl RdpClient {
             return false;
         }
 
+        // The previous connection's input and virtual-channel transactions
+        // belong to its own desktop and channel IDs. In particular, never
+        // replay a queued click or keystroke over a fresh login screen.
+        if !discard_interrupted_input(&mut self.input_event_receiver) {
+            return false;
+        }
+        for _ in 0..self.clipboard_event_receiver.len() {
+            if self.clipboard_event_receiver.try_recv().is_err() {
+                break;
+            }
+        }
+
         // Keep bounded retries from exhausting their budget before a transient
         // network failure has had time to clear. A close during the wait is
         // handled by the connection loop before another connection attempt starts.
         cancelable_operation(tokio::time::sleep(Duration::from_secs(1)), &mut self.close_receiver)
             .await
             .is_some()
+            && !*self.graceful_close_receiver.borrow()
     }
 
     fn emit_user_initiated_termination(&self) {
@@ -2197,6 +2225,18 @@ impl RdpClient {
             .output_event_sender
             .try_send(RdpOutputEvent::Terminated(Ok(GracefulDisconnectReason::UserInitiated)));
     }
+}
+
+// Take a snapshot so a concurrent producer cannot keep this loop alive.
+fn discard_interrupted_input(receiver: &mut mpsc::Receiver<RdpInputEvent>) -> bool {
+    for _ in 0..receiver.len() {
+        match receiver.try_recv() {
+            Ok(RdpInputEvent::Close) => return false,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    true
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3160,7 +3200,7 @@ fn build_connector(
     #[cfg(feature = "sound")]
     if config.channels.audio_capture {
         drdynvc = drdynvc.with_listener(crate::audio::AudioInputListener {
-            sender: input_sender.clone(),
+            queue: Arc::clone(&input_sender.audio_input),
             config: config.channels.audio.clone(),
         });
     }
@@ -3561,16 +3601,18 @@ async fn bootstrap_udp_transport(
     config: UdpBootstrapConfig,
 ) -> ConnectorResult<ironrdp_rdpeudp_tokio::UdpTransport> {
     let mut bootstrap = ironrdp_rdpeudp_tokio::MultitransportBootstrap::new(request);
+    let mut connection = ironrdp_rdpeudp::ConnectionConfig {
+        offer_version: config.offer_version,
+        ..ironrdp_rdpeudp::ConnectionConfig::default()
+    };
+    if config.offer_version != ironrdp_rdpeudp::pdu::UdpVersion::V3 {
+        // At 180 ms RTT, a 64-packet window with a 1232-byte MTU limits
+        // graphics to about 3.5 Mbit/s. Allow up to 512 packets in flight
+        // toward us. Outbound traffic still follows the peer's window.
+        connection.log_window_size = 9;
+    }
     bootstrap
-        .connect(
-            config.peer,
-            config.server_name,
-            ironrdp_rdpeudp::ConnectionConfig {
-                offer_version: config.offer_version,
-                ..ironrdp_rdpeudp::ConnectionConfig::default()
-            },
-            config.tls,
-        )
+        .connect(config.peer, config.server_name, connection, config.tls)
         .await
         .map_err(|error| {
             let failure = match error.kind() {
@@ -3598,16 +3640,25 @@ async fn bootstrap_udp_transport(
 
 pub(crate) type ConnectOutput = (ConnectionOutcome, UpgradedFramed, UdpTunnel);
 
+// Even with graphics on UDP, key releases, button edges and display changes
+// use the main TCP stream. Do not hold them for a previous write's ACK.
+fn interactive_tcp(stream: TcpStream) -> TcpStream {
+    if let Err(error) = stream.set_nodelay(true) {
+        warn!(%error, "Could not enable TCP_NODELAY for interactive input");
+    }
+    stream
+}
+
 /// Opens a TCP connection, abandoning each resolved address after `attempt_timeout`.
 async fn connect_tcp(dest: &str, attempt_timeout: Option<Duration>) -> io::Result<TcpStream> {
     let Some(attempt_timeout) = attempt_timeout else {
-        return TcpStream::connect(dest).await;
+        return TcpStream::connect(dest).await.map(interactive_tcp);
     };
 
     let mut last_error = None;
     for address in tokio::net::lookup_host(dest).await? {
         match tokio::time::timeout(attempt_timeout, TcpStream::connect(address)).await {
-            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Ok(stream)) => return Ok(interactive_tcp(stream)),
             Ok(Err(error)) => last_error = Some(error),
             Err(_) => {
                 last_error = Some(io::Error::new(
@@ -5332,9 +5383,10 @@ async fn active_session(
     fake_events_interval: Option<Duration>,
     auto_reconnect_cookie: &mut Option<ServerAutoReconnect>,
     reconnect_attempt: &mut u32,
-    session_status: &SessionStatus,
+    input_sender: &RdpInputSender,
     #[cfg(feature = "telemetry")] connection_started: Instant,
 ) -> SessionResult<RdpControlFlow> {
+    let session_status = input_sender.session_status.as_ref();
     let (mut reader, mut writer) = split_tokio_framed(framed);
     let desktop_size = connection_result.desktop_size;
     let multitransport_soft_sync = connection_result.multitransport_soft_sync();
@@ -5445,6 +5497,16 @@ async fn active_session(
         #[cfg(not(feature = "video"))]
         let video_deadline: Option<tokio::time::Instant> = None;
         let mut malformed_bitmap_redraw_queued = false;
+        let audio_input = async {
+            #[cfg(feature = "sound")]
+            {
+                input_sender.audio_input.recv().await
+            }
+            #[cfg(not(feature = "sound"))]
+            {
+                core::future::pending::<DvcMessageBatch>().await
+            }
+        };
         let clipboard_event = async {
             #[cfg(any(
                 feature = "clipboard",
@@ -5657,6 +5719,9 @@ async fn active_session(
                         }
                     }
                     }
+                }
+                batch = audio_input, if !graceful_shutdown_sent => {
+                    ActiveSessionIteration::dvc(batch)
                 }
                 clipboard_event = clipboard_event => {
                     #[cfg(any(feature = "clipboard", feature = "usb", feature = "pnp", feature = "remote-assistance"))]
@@ -7855,6 +7920,25 @@ mod tests {
         );
     }
 
+    // oracle: a scale change can complete without a new framebuffer.
+    #[test]
+    fn scale_only_update_does_not_hold_up_the_next_resize() {
+        let mut queue = ResizeQueue::default();
+        let size = (1280, 720);
+        let previous = resize_request(size.0, size.1);
+        queue.mark_in_flight(previous.clone(), (800, 600));
+        assert!(queue.completed(size));
+        let mut scale = previous.clone();
+        scale.scale_factor = 150;
+        queue.mark_in_flight(scale, size);
+        assert!(queue.deadline().is_none());
+        assert!(!queue.asks_for_current_layout(&previous, size));
+
+        queue.mark_in_flight(resize_request(1440, 900), size);
+        assert!(queue.deadline().is_some());
+        assert!(queue.completed((1440, 900)));
+    }
+
     #[test]
     fn resize_queue_coalesces_later_requests_until_reactivation() {
         let first = resize_request(1024, 768);
@@ -8009,6 +8093,59 @@ mod tests {
         assert_eq!(AutoReconnectPolicy::new(0).next_attempt(0, true), None);
     }
 
+    // oracle: queued events target the old desktop. A pending close cancels
+    // the next attempt even if the old connection failed before reading it.
+    #[test]
+    fn reconnect_discards_old_input_and_honors_a_pending_close() {
+        let (sender, mut receiver) = RdpInputSender::channel(2);
+        sender.try_send(RdpInputEvent::FastPath(SmallVec::new())).unwrap();
+        assert!(discard_interrupted_input(&mut receiver));
+        assert!(receiver.is_empty());
+        sender.try_send(RdpInputEvent::Close).unwrap();
+        assert!(!discard_interrupted_input(&mut receiver));
+    }
+
+    // oracle: closing an interrupted viewer must terminate the connection
+    // loop, both before the prompt and during the reconnect delay.
+    #[tokio::test]
+    async fn user_close_wins_over_a_server_authorized_reconnect() {
+        let (output, mut events) = crate::output_channel::output_channel(2);
+        let mut client = RdpClient::new(test_config_builder().build().unwrap(), output);
+        let sender = client.input_sender();
+        let cookie = ServerAutoReconnect {
+            logon_id: 42,
+            random_bits: [0x42; 16],
+        };
+        let policy = Some(AutoReconnectPolicy::new(1));
+        let mut attempts = 0;
+        let interrupted = client.try_auto_reconnect(policy, &mut attempts, Some(&cookie));
+        let viewer = async {
+            let Some(RdpOutputEvent::AutoReconnecting {
+                response,
+                attempt,
+                maximum_attempts,
+                ..
+            }) = events.recv().await
+            else {
+                panic!("expected automatic reconnect notification");
+            };
+            assert_eq!((attempt, maximum_attempts), (1, 1));
+            response.send(AutoReconnectDecision::Continue).unwrap();
+            tokio::task::yield_now().await;
+            sender.request_close();
+        };
+        let (retry, ()) = tokio::join!(interrupted, viewer);
+        assert!(!retry);
+        assert_eq!(attempts, 1);
+
+        let (output, _events) = crate::output_channel::output_channel(2);
+        let mut client = RdpClient::new(test_config_builder().build().unwrap(), output);
+        client.input_sender().request_graceful_close();
+        attempts = 0;
+        assert!(!client.try_auto_reconnect(policy, &mut attempts, Some(&cookie)).await);
+        assert_eq!(attempts, 0);
+    }
+
     #[test]
     fn protocol_decode_errors_do_not_trigger_auto_reconnect() {
         let decode_error = ironrdp_pdu::find_size(&[0x01]).expect_err("invalid fast-path action must fail");
@@ -8134,12 +8271,10 @@ mod tests {
                 .expect("bind a loopback listener");
             let address = listener.local_addr().expect("listener address").to_string();
 
-            connect_tcp(&address, Some(Duration::from_secs(5)))
-                .await
-                .expect("connect with an attempt timeout");
-            connect_tcp(&address, None)
-                .await
-                .expect("connect without an attempt timeout");
+            for timeout in [Some(Duration::from_secs(5)), None] {
+                let stream = connect_tcp(&address, timeout).await.expect("connect to loopback");
+                assert!(stream.nodelay().expect("read TCP_NODELAY"));
+            }
 
             drop(listener);
             assert!(connect_tcp(&address, Some(Duration::from_secs(5))).await.is_err());

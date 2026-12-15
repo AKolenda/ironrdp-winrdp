@@ -9,19 +9,19 @@
 
 use core::time::Duration;
 use std::borrow::Cow;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Instant;
 
-use ironrdp_dvc::{DrdynvcClient, DvcChannelListener, DvcClientProcessor};
+use ironrdp_dvc::{DrdynvcClient, DvcChannelListener, DvcClientProcessor, DvcMessageBatch};
 use ironrdp_pdu::pdu_other_err;
+use ironrdp_rdpeai::client::{PduResult, RdpeaiClient, UplinkKind};
 use ironrdp_rdpsnd::client::{Clock, DVC_CHANNEL_NAME, LOSSY_DVC_CHANNEL_NAME, RdpsndClientHandler, RdpsndDvcState};
 use ironrdp_rdpsnd::pdu::{AudioFormat, AudioFormatFlags, PitchPdu, QualityMode, VolumePdu};
 use ironrdp_rdpsnd_native::capture::CaptureConfig;
 use ironrdp_rdpsnd_native::cpal::{PlaybackConfig, RdpsndBackend};
 pub use ironrdp_rdpsnd_native::{AudioDeviceInfo, Direction, list_devices};
 use ironrdp_rdpsnd_native::{DeviceSelector, RdpeaiCaptureBackend};
-
-use crate::rdp::{RdpInputEvent, RdpInputSender};
 
 /// `.rdp` property naming the audio output device (IronRDP extension).
 pub const OUTPUT_DEVICE_PROPERTY: &str = "ironrdp_audiooutputdevice";
@@ -145,6 +145,90 @@ pub(crate) fn attach_playback(
         .with_dynamic_channel_factory(LOSSY_DVC_CHANNEL_NAME, move || lossy.lossy_channel())
 }
 
+/// A single consumer drains each batch atomically. Never mix samples into the
+/// keyboard/mouse queue, nor let real-time traffic overtake a format reply.
+#[derive(Default)]
+pub(crate) struct AudioInputQueue {
+    packets: Mutex<VecDeque<AudioInputPacket>>,
+    ready: tokio::sync::Notify,
+}
+
+struct AudioInputPacket {
+    // Dynamic channel IDs can be reused after the server closes capture.
+    channel: Weak<()>,
+    kind: UplinkKind,
+    queued: Instant,
+    batch: DvcMessageBatch,
+}
+
+impl core::fmt::Debug for AudioInputQueue {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AudioInputQueue").finish_non_exhaustive()
+    }
+}
+
+impl AudioInputQueue {
+    const CAPACITY: usize = 8;
+    const MAX_AGE: Duration = Duration::from_millis(250);
+
+    fn push(&self, channel: &Arc<()>, kind: UplinkKind, batch: DvcMessageBatch) -> PduResult<()> {
+        let mut packets = self.packets.lock().unwrap_or_else(PoisonError::into_inner);
+        if packets.len() == Self::CAPACITY {
+            packets.retain(|packet| packet.channel.strong_count() != 0);
+        }
+        if packets.len() == Self::CAPACITY {
+            // Sacrifice the oldest complete sample packet, never a fragment
+            // or control reply. An all-control backlog cannot grow unbounded.
+            if let Some(index) = packets.iter().position(|packet| packet.kind == UplinkKind::Samples) {
+                packets.remove(index);
+            } else if kind == UplinkKind::Samples {
+                return Ok(());
+            } else {
+                return Err(pdu_other_err!("AUDIO_INPUT control queue full"));
+            }
+        }
+        packets.push_back(AudioInputPacket {
+            channel: Arc::downgrade(channel),
+            kind,
+            queued: Instant::now(),
+            batch,
+        });
+        drop(packets);
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    fn pop(&self, now: Instant) -> Option<DvcMessageBatch> {
+        let mut packets = self.packets.lock().unwrap_or_else(PoisonError::into_inner);
+        while let Some(packet) = packets.pop_front() {
+            if packet.channel.strong_count() == 0 {
+                continue;
+            }
+            if packet.kind == UplinkKind::Samples && now.saturating_duration_since(packet.queued) > Self::MAX_AGE {
+                continue;
+            }
+            // Notify holds a single permit. A burst of callbacks can coalesce
+            // into one wakeup, so leave a permit for the next complete batch.
+            if !packets.is_empty() {
+                self.ready.notify_one();
+            }
+            return Some(packet.batch);
+        }
+        None
+    }
+
+    pub(crate) async fn recv(&self) -> DvcMessageBatch {
+        loop {
+            // The session polls this future on each network event. Do not
+            // take the capture lock or read the clock when no mic is active.
+            self.ready.notified().await;
+            if let Some(batch) = self.pop(Instant::now()) {
+                return batch;
+            }
+        }
+    }
+}
+
 /// Listener that hands out a fresh [`ironrdp_rdpeai::client::RdpeaiClient`] on every
 /// `DVC Create Request` for the AUDIO_INPUT channel.
 ///
@@ -155,7 +239,7 @@ pub(crate) fn attach_playback(
 /// (and the underlying capture backend/cpal stream) on every open, matching how the RDPEWA
 /// listener is wired.
 pub(crate) struct AudioInputListener {
-    pub(crate) sender: RdpInputSender,
+    pub(crate) queue: Arc<AudioInputQueue>,
     pub(crate) config: AudioConfig,
 }
 
@@ -165,19 +249,82 @@ impl DvcChannelListener for AudioInputListener {
     }
 
     fn create(&mut self, _channel_id: ironrdp_dvc::DynamicChannelId) -> Option<Box<dyn DvcClientProcessor>> {
-        let sender = self.sender.clone();
-        Some(Box::new(ironrdp_rdpeai::client::RdpeaiClient::new(
+        let queue = Arc::clone(&self.queue);
+        let channel = Arc::new(());
+        let processor = RdpeaiClient::with_batch_uplink(
             Box::new(RdpeaiCaptureBackend::with_config(self.config.capture())),
-            Box::new(move |channel_id, messages| {
-                sender
-                    .try_send(RdpInputEvent::SendDvcMessages { channel_id, messages })
-                    .map_err(|_| pdu_other_err!("send AUDIO_INPUT messages to the event loop"))?;
-                Ok(())
-            }),
-        )))
+            Box::new(move |kind, batch| queue.push(&channel, kind, batch)),
+        )
+        .with_ordered_replies();
+        Some(Box::new(processor))
     }
 
     fn is_available(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn batch(id: u32) -> DvcMessageBatch {
+        DvcMessageBatch::try_new(id, Vec::new()).unwrap()
+    }
+
+    // oracle: MS-RDPEAI §3.2.5.3.2. Every queued format reply must precede
+    // newer samples, even when the consumer is temporarily blocked.
+    #[test]
+    fn saturated_capture_preserves_control_and_the_latest_complete_packets() {
+        let queue = AudioInputQueue::default();
+        let channel = Arc::new(());
+        queue.push(&channel, UplinkKind::Samples, batch(1)).unwrap();
+        queue.push(&channel, UplinkKind::Control, batch(2)).unwrap();
+        for id in 3..=20 {
+            queue.push(&channel, UplinkKind::Samples, batch(id)).unwrap();
+        }
+        let received = core::iter::from_fn(|| queue.pop(Instant::now()))
+            .map(|batch| batch.channel_id())
+            .collect::<Vec<_>>();
+        assert_eq!(received, [2, 14, 15, 16, 17, 18, 19, 20]);
+    }
+
+    // oracle: a new channel may have the same numeric ID but a different format.
+    #[test]
+    fn closed_channels_and_stale_samples_are_not_replayed() {
+        let queue = AudioInputQueue::default();
+        let old = Arc::new(());
+        queue.push(&old, UplinkKind::Control, batch(7)).unwrap();
+        queue.push(&old, UplinkKind::Samples, batch(7)).unwrap();
+        drop(old);
+        let current = Arc::new(());
+        queue.push(&current, UplinkKind::Control, batch(7)).unwrap();
+        queue.push(&current, UplinkKind::Samples, batch(7)).unwrap();
+        let now = Instant::now() + Duration::from_secs(1);
+        assert_eq!(queue.pop(now).unwrap().channel_id(), 7);
+        assert!(queue.pop(now).is_none());
+    }
+
+    // oracle: the session polls a fresh receive future each time it services
+    // another channel. Coalesced wakeups must still drain the entire burst.
+    #[tokio::test]
+    async fn microphone_bursts_survive_cancelled_receive_futures() {
+        let queue = AudioInputQueue::default();
+        let channel = Arc::new(());
+        tokio::select! {
+            biased;
+            _ = queue.recv() => panic!("empty queue returned a batch"),
+            () = core::future::ready(()) => {}
+        }
+        for id in 1..=4 {
+            queue.push(&channel, UplinkKind::Samples, batch(id)).unwrap();
+        }
+        for expected in 1..=4 {
+            tokio::select! {
+                biased;
+                actual = queue.recv() => assert_eq!(actual.channel_id(), expected),
+                () = core::future::ready(()) => panic!("missed wakeup for batch {expected}"),
+            }
+        }
     }
 }

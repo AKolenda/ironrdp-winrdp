@@ -59,6 +59,18 @@ impl DvcMessageBatch {
         Self { channel_id, messages }
     }
 
+    /// Encodes messages for a single dynamic channel and keeps their routing
+    /// information. The encoder writes the channel ID into every fragment, so
+    /// there is no need to decode the fragments again to validate their IDs.
+    pub fn encode(
+        channel_id: DynamicChannelId,
+        messages: Vec<DvcMessage>,
+        flags: ironrdp_svc::ChannelFlags,
+    ) -> EncodeResult<Self> {
+        let messages = encode_dvc_messages(channel_id, messages, flags)?;
+        Ok(Self::new(channel_id, messages))
+    }
+
     /// Creates a batch after verifying that every message is DVC data addressed to `channel_id`.
     ///
     /// Use this for messages obtained from outside this crate, where the channel ID has not
