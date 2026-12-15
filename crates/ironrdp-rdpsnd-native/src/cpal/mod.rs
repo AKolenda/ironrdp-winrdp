@@ -10,11 +10,13 @@
 //! stream, because CPAL streams are not `Send`, and reopens it when the device disappears or, when
 //! following the system default, when the default device changes.
 
+mod worker;
+
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::time::Duration;
 use std::borrow::Cow;
-use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
 
 use cpal::traits::{DeviceTrait as _, StreamTrait as _};
 use cpal::{SampleFormat, StreamConfig};
@@ -26,6 +28,7 @@ use ringbuf::traits::{Consumer as _, Observer as _, Producer as _, Split as _};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 use tracing::{debug, error, info, warn};
 
+use self::worker::DeviceWorker;
 use crate::device::{self, DeviceSelector, Direction};
 use crate::error::{RdpsndNativeError, RdpsndNativeErrorKind, RdpsndNativeResult};
 
@@ -303,7 +306,6 @@ struct ActiveStream {
     channels: usize,
     sample_rate: u32,
     shared: Arc<StreamShared>,
-    thread: JoinHandle<()>,
     decoded: Vec<i16>,
 }
 
@@ -320,6 +322,8 @@ impl core::fmt::Debug for ActiveStream {
 #[derive(Debug)]
 pub struct RdpsndBackend {
     config: PlaybackConfig,
+    worker: Option<DeviceWorker>,
+    capabilities: Arc<OnceLock<Option<Vec<cpal::SupportedStreamConfigRange>>>>,
     stream: Option<ActiveStream>,
     volume: Arc<AtomicU32>,
     /// Whether the server has sent a volume during this connection.
@@ -342,13 +346,30 @@ impl RdpsndBackend {
     pub fn with_config(config: PlaybackConfig) -> Self {
         let mut config = config;
         config.latency = config.latency.clamp(MIN_PLAYBACK_LATENCY, MAX_PLAYBACK_LATENCY);
-        Self {
+        let mut backend = Self {
             config,
+            worker: None,
+            capabilities: Arc::default(),
             stream: None,
             volume: Arc::new(AtomicU32::new(pack_volume(0xFFFF, 0xFFFF))),
             volume_received: false,
             formats: fallback_formats(),
+        };
+        if let Err(error) = backend.device_worker() {
+            warn!(%error, "Could not start audio device discovery");
         }
+        backend
+    }
+
+    fn device_worker(&mut self) -> std::io::Result<&DeviceWorker> {
+        if self.worker.as_ref().is_none_or(DeviceWorker::is_finished) {
+            let selector = self.config.device.clone();
+            let capabilities = Arc::clone(&self.capabilities);
+            self.worker = Some(DeviceWorker::spawn(move || {
+                capabilities.get_or_init(|| device_configs(&selector));
+            })?);
+        }
+        Ok(self.worker.as_ref().expect("worker started above"))
     }
 
     fn open(&mut self, format: &AudioFormat) -> RdpsndNativeResult<()> {
@@ -368,36 +389,32 @@ impl RdpsndBackend {
                 )
             })?;
         let (producer, consumer) = HeapRb::<i16>::new(ring_samples).split();
-        let mut playout = Playout {
+        let shared = Arc::new(StreamShared::default());
+        shared.volume_received.store(self.volume_received, Ordering::Relaxed);
+        let playout = Playout {
             consumer,
             controller: PlayoutController::new(sample_rate, self.config.latency),
             channels,
             startup_allowance: frames_in(self.config.latency.max(Duration::from_millis(100)), sample_rate),
             // A quarter of a second covers any device period in practice.
             scratch: Vec::with_capacity(frames_in(Duration::from_millis(250), sample_rate) * channels),
-            shared: Arc::default(),
+            shared: Arc::clone(&shared),
         };
 
-        let shared = Arc::new(StreamShared::default());
-        shared.volume_received.store(self.volume_received, Ordering::Relaxed);
-        playout.shared = Arc::clone(&shared);
-        let thread = {
-            let shared = Arc::clone(&shared);
-            let volume = Arc::clone(&self.volume);
-            let selector = self.config.device.clone();
-            let config = StreamConfig {
-                channels: format.n_channels,
-                sample_rate,
-                buffer_size: cpal::BufferSize::Default,
-            };
-            thread::Builder::new()
-                .name("rdpsnd-playback".to_owned())
-                .spawn(move || run_stream(&selector, &config, playout, &shared, &volume))
-                .map_err(|e| {
-                    RdpsndNativeError::new("spawning the playback thread", RdpsndNativeErrorKind::StreamBuild)
-                        .with_source(e)
-                })?
+        let device_state = Arc::clone(&shared);
+        let volume = Arc::clone(&self.volume);
+        let selector = self.config.device.clone();
+        let config = StreamConfig {
+            channels: format.n_channels,
+            sample_rate,
+            buffer_size: cpal::BufferSize::Default,
         };
+        self.device_worker()
+            .map_err(|e| {
+                RdpsndNativeError::new("spawning the playback thread", RdpsndNativeErrorKind::StreamBuild)
+                    .with_source(e)
+            })?
+            .start(move || run_stream(&selector, &config, playout, &device_state, &volume));
 
         debug!(?format, latency = ?self.config.latency, "Opened playback stream");
         self.stream = Some(ActiveStream {
@@ -407,7 +424,6 @@ impl RdpsndBackend {
             channels,
             sample_rate,
             shared,
-            thread,
             decoded: Vec::new(),
         });
         Ok(())
@@ -501,7 +517,9 @@ impl RdpsndClientHandler for RdpsndBackend {
         // Windows lists its formats from most to least preferred and then picks among the client's
         // according to the quality mode and the measured bandwidth, so every format the device can
         // play is advertised, in the server's order.
-        let configs = device_configs(&self.config.device);
+        // Discovery runs independently. If the device is still starting,
+        // use the same fallback as a device with no published layouts.
+        let configs = self.capabilities.get().and_then(Option::as_deref);
         let decodable: Vec<AudioFormat> = server_formats
             .iter()
             .filter(|format| Decoder::supports(format))
@@ -509,7 +527,7 @@ impl RdpsndClientHandler for RdpsndBackend {
             .collect();
         let mut chosen: Vec<AudioFormat> = decodable
             .iter()
-            .filter(|format| device_accepts(configs.as_deref(), format))
+            .filter(|format| device_accepts(configs, format))
             .cloned()
             .collect();
         if chosen.is_empty() && !decodable.is_empty() {
@@ -527,10 +545,11 @@ impl RdpsndClientHandler for RdpsndBackend {
     }
 
     fn wave(&mut self, format: &AudioFormat, _ts: u32, data: Cow<'_, [u8]>) {
-        if self
-            .stream
-            .as_ref()
-            .is_some_and(|stream| !stream.format.matches_for_negotiation(format))
+        if self.worker.as_ref().is_some_and(DeviceWorker::is_finished)
+            || self
+                .stream
+                .as_ref()
+                .is_some_and(|stream| !stream.format.matches_for_negotiation(format))
         {
             debug!(?format, "New audio format");
             self.close();
@@ -582,7 +601,9 @@ impl RdpsndClientHandler for RdpsndBackend {
         if let Some(stream) = self.stream.as_ref() {
             stream.shared.volume_received.store(true, Ordering::Relaxed);
             stream.shared.volume_changed.store(true, Ordering::Relaxed);
-            stream.thread.thread().unpark();
+            if let Some(worker) = &self.worker {
+                worker.wake();
+            }
         }
     }
 
@@ -593,10 +614,9 @@ impl RdpsndClientHandler for RdpsndBackend {
 
     fn close(&mut self) {
         if let Some(stream) = self.stream.take() {
-            stream.shared.ended.store(true, Ordering::Relaxed);
-            stream.thread.thread().unpark();
-            if let Err(error) = stream.thread.join() {
-                error!(?error, "Failed to join the playback thread");
+            stream.shared.ended.store(true, Ordering::Release);
+            if let Some(worker) = &self.worker {
+                worker.cancel();
             }
         }
     }
@@ -728,6 +748,10 @@ fn build_stream(
                     return;
                 };
                 // The stream thread only holds the lock between streams.
+                if shared.ended.load(Ordering::Acquire) {
+                    samples.fill(0);
+                    return;
+                }
                 let Ok(mut playout) = playout.try_lock() else {
                     samples.fill(0);
                     return;
