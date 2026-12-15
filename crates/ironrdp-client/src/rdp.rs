@@ -1141,27 +1141,35 @@ impl ResizeRequest {
         }
     }
 
-    /// Prepares the request for sending over Display Control.
-    ///
-    /// A layout request is first fitted to the server capabilities and replaced by the fitted
-    /// layout, so the desktop size reported to RAIL and used on fallback is the one the server
-    /// applies. A layout that cannot be fitted is returned as an error.
-    fn prepare(&mut self, active_stage: &mut ActiveStage) -> Option<SessionResult<DvcMessageBatch>> {
-        let Some(layout) = &self.layout else {
-            return active_stage.prepare_resize(
+    /// Track the actual wire dimensions for RAIL and completion matching.
+    /// Keep plain requests distinct from explicit monitor layouts, even when fitted.
+    fn fit(&mut self, capabilities: &DisplayControlCapabilities) -> SessionResult<DisplayControlMonitorLayout> {
+        let layout = match &self.layout {
+            Some(layout) => layout.clone(),
+            None => DisplayControlMonitorLayout::new_single_primary_monitor(
                 u32::from(self.width),
                 u32::from(self.height),
                 Some(self.scale_factor),
                 self.physical_size,
-            );
+            )
+            .map_err(SessionError::encode)?,
         };
-        if let Some(capabilities) = active_stage.display_control_capabilities() {
-            match layout.fit_to_capabilities(&capabilities) {
-                Ok(fitted) => *self = Self::from_layout(fitted),
-                Err(error) => return Some(Err(SessionError::encode(error))),
-            }
+        let fitted = layout.fit_to_capabilities(capabilities).map_err(SessionError::encode)?;
+        if self.layout.is_some() {
+            *self = Self::from_layout(fitted.clone());
+        } else {
+            let (width, height) = fitted.desktop_size();
+            self.width = u16::try_from(width).expect("single monitor width is at most 8192");
+            self.height = u16::try_from(height).expect("single monitor height is at most 8192");
         }
-        active_stage.prepare_monitor_layout(self.layout.as_ref().expect("a layout request keeps its layout"))
+        Ok(fitted)
+    }
+
+    fn prepare(&mut self, active_stage: &mut ActiveStage) -> Option<SessionResult<DvcMessageBatch>> {
+        match self.fit(&active_stage.display_control_capabilities()?) {
+            Ok(layout) => active_stage.prepare_monitor_layout(&layout),
+            Err(error) => Some(Err(error)),
+        }
     }
 
     /// The reconnection replacing this request when Display Control cannot apply it.
@@ -1262,8 +1270,16 @@ const DISPLAY_CONTROL_READY_TIMEOUT: Duration = Duration::from_secs(10);
 /// The largest virtual desktop width or height the GCC Client Monitor Data block may describe.
 const MAX_VIRTUAL_DESKTOP_DIMENSION: u32 = 32_766;
 
+#[derive(Clone, Copy, Default)]
+enum ResizeFallback {
+    #[default]
+    Reconnect,
+    ScaleLocally,
+}
+
 #[derive(Default)]
 struct ResizeQueue {
+    fallback: ResizeFallback,
     in_flight: Option<InFlightResize>,
     pending: Option<TimedResizeRequest>,
     /// The last request followed by a matching output reset or reactivation. Connection
@@ -1272,8 +1288,15 @@ struct ResizeQueue {
 }
 
 impl ResizeQueue {
+    fn keeps_connection(&self, request: &ResizeRequest) -> bool {
+        request.layout.is_none() && matches!(self.fallback, ResizeFallback::ScaleLocally)
+    }
+
     fn deadline(&self) -> Option<tokio::time::Instant> {
-        match (self.in_flight.as_ref(), self.pending.as_ref()) {
+        // A local scaler can keep the latest request until late capabilities arrive.
+        // In-flight requests still expire so a silent server cannot block later resizes.
+        let pending = self.pending.as_ref().filter(|p| !self.keeps_connection(&p.request));
+        match (self.in_flight.as_ref(), pending) {
             (Some(in_flight), Some(pending)) => Some(core::cmp::min(in_flight.deadline, pending.deadline)),
             (Some(in_flight), None) => Some(in_flight.deadline),
             (None, Some(pending)) => Some(pending.deadline),
@@ -1289,6 +1312,7 @@ impl ResizeQueue {
     }
 
     fn mark_in_flight(&mut self, request: ResizeRequest, desktop_size: (u16, u16)) {
+        self.pending = None;
         // A single-monitor scale or physical-size update may not cause any
         // pixel change. Waiting for a reset here would block the next actual
         // resize until the fallback timeout. Keep multi-monitor changes in
@@ -1384,6 +1408,12 @@ impl ResizeQueue {
         let expired = if let Some(in_flight) = self.in_flight.as_ref()
             && now >= in_flight.deadline
         {
+            if self.keeps_connection(&in_flight.request) {
+                debug!("Display resize was not acknowledged, keeping the current connection");
+                self.in_flight = None;
+                self.confirmed_layout = None;
+                return None;
+            }
             Some((
                 self.pending
                     .as_ref()
@@ -1393,7 +1423,7 @@ impl ResizeQueue {
         } else {
             self.pending
                 .as_ref()
-                .filter(|pending| now >= pending.deadline)
+                .filter(|pending| now >= pending.deadline && !self.keeps_connection(&pending.request))
                 .map(|pending| {
                     (
                         pending.request.clone(),
@@ -1433,6 +1463,7 @@ pub struct RdpClient {
     close_receiver: watch::Receiver<bool>,
     graceful_close_receiver: watch::Receiver<bool>,
     auto_reconnect_maximum_attempts: Option<u32>,
+    resize_fallback: ResizeFallback,
     desktop_update_enabled: bool,
     #[cfg(feature = "clipboard")]
     cliprdr_backend_factory: Option<Box<dyn CliprdrBackendFactory + Send>>,
@@ -1459,6 +1490,7 @@ impl RdpClient {
             close_receiver,
             graceful_close_receiver,
             auto_reconnect_maximum_attempts: None,
+            resize_fallback: ResizeFallback::default(),
             desktop_update_enabled: false,
             #[cfg(feature = "clipboard")]
             cliprdr_backend_factory: None,
@@ -1512,6 +1544,15 @@ impl RdpClient {
                 self.config.properties.set_desktop_scale_factor(scale_factor);
             }
         }
+        self
+    }
+
+    /// Keep an active connection when a single-monitor resize is unavailable, rejected or ignored.
+    /// The viewer must fit the current framebuffer to its window until a new layout arrives.
+    /// An interrupted activation still requires a reconnect because the desktop is no longer active.
+    #[must_use]
+    pub fn with_local_resize_fallback(mut self) -> Self {
+        self.resize_fallback = ResizeFallback::ScaleLocally;
         self
     }
 
@@ -2045,6 +2086,7 @@ impl RdpClient {
                 &self.output_event_sender,
                 self.framebuffer.as_ref(),
                 self.desktop_update_enabled,
+                self.resize_fallback,
                 &mut self.input_event_receiver,
                 &mut self.clipboard_event_receiver,
                 &mut self.close_receiver,
@@ -5041,7 +5083,7 @@ enum RdpControlFlow {
     ServerRedirection(Box<ServerRedirectionPdu>),
 }
 
-/// Per-second session performance counters, logged at INFO as `session perf` so
+/// Per-second session performance counters, enabled with `IRONRDP_LOG=ironrdp_perf=debug` so
 /// transports (TCP vs reliable UDP) can be compared from the log alone.
 ///
 /// `busy_pct` is PDU decoding, `convert_pct` turning decoded graphics into the host's
@@ -5113,7 +5155,8 @@ impl PerfCounters {
             "tcp"
         };
         let uptime = self.started.elapsed().as_secs_f64();
-        info!(
+        debug!(
+            target: "ironrdp_perf",
             transport,
             fps = format_args!("{:.1}", f64::from(frames) / secs),
             kbps = format_args!("{:.0}", bytes as f64 * 8.0 / 1000.0 / secs),
@@ -5468,6 +5511,7 @@ async fn active_session(
     output_event_sender: &crate::output_channel::OutputEventSender,
     framebuffer: Option<&SharedFramebuffer>,
     desktop_update_enabled: bool,
+    resize_fallback: ResizeFallback,
     input_event_receiver: &mut mpsc::Receiver<RdpInputEvent>,
     clipboard_event_receiver: &mut mpsc::UnboundedReceiver<RdpInputEvent>,
     close_receiver: &mut watch::Receiver<bool>,
@@ -5534,10 +5578,16 @@ async fn active_session(
             .map_err(|error| ironrdp_session::custom_err!("queue initial RemoteApp launch", error))?;
     }
 
-    // Timer interval for driving clipboard lock timeouts.
-    let mut cleanup_interval = tokio::time::interval(Duration::from_secs(5));
+    // These timers check current state. A burst of overdue ticks after suspend
+    // cannot do useful work and would compete with the first new input.
+    let periodic = |period| {
+        let mut timer = tokio::time::interval(period);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        timer
+    };
+    let mut cleanup_interval = periodic(Duration::from_secs(5));
     #[cfg(feature = "rdpdr")]
-    let mut rdpdr_deferred_interval = tokio::time::interval(Duration::from_millis(50));
+    let mut rdpdr_deferred_interval = periodic(Duration::from_millis(50));
 
     // Anti-idle: track the time of the last real input and the last known mouse position so we can
     // synthesize a no-op mouse move when the session has been idle for too long. Default to the
@@ -5549,8 +5599,11 @@ async fn active_session(
     let mut input_batcher = FastPathInputBatcher::new(input_send_interval, now);
     let mut input_priority = InputPriority::default();
     let mut fake_events_interval =
-        fake_events_interval.map(|interval| tokio::time::interval(core::cmp::max(interval, Duration::from_secs(1))));
-    let mut resize_queue = ResizeQueue::default();
+        fake_events_interval.map(|interval| periodic(core::cmp::max(interval, Duration::from_secs(1))));
+    let mut resize_queue = ResizeQueue {
+        fallback: resize_fallback,
+        ..ResizeQueue::default()
+    };
     let mut rail_queue_release_deadline = None;
     let mut graceful_shutdown_sent = false;
     let mut visibility = input_sender.output_suppression.subscribe();
@@ -5919,6 +5972,11 @@ async fn active_session(
                             ActiveSessionIteration::outputs(Vec::new())
                         } else if let Some(dvc_batch) = request.prepare(&mut active_stage) {
                             match dvc_batch {
+                                Err(error) if resize_queue.keeps_connection(&request) => {
+                                    resize_queue.pending = None;
+                                    debug!(%error, "Cannot encode display resize, using local scaling");
+                                    ActiveSessionIteration::outputs(Vec::new())
+                                }
                                 Err(error) if request.layout.is_some() => {
                                     if !report_rejected_monitor_layout(output_event_sender, close_receiver, &error).await? {
                                         return Ok(RdpControlFlow::TerminatedGracefully(
@@ -5942,6 +6000,10 @@ async fn active_session(
                                 }
                             }
                         } else if resize_queue.drop_metadata_only(&request, framebuffer_size) {
+                            ActiveSessionIteration::outputs(Vec::new())
+                        } else if resize_queue.keeps_connection(&request) {
+                            resize_queue.pending = None;
+                            debug!("Display Control is unavailable, using local scaling");
                             ActiveSessionIteration::outputs(Vec::new())
                         } else {
                             // TODO(#271): use the "auto-reconnect cookie": https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/15b0d1c9-2891-4adb-a45e-deb4aeeeab7c
@@ -7315,6 +7377,11 @@ async fn active_session(
                         .prepare(&mut active_stage)
                         .ok_or_else(|| ironrdp_session::general_err!("Display Control became unavailable"))?
                     {
+                        Err(error) if resize_queue.keeps_connection(&request) => {
+                            resize_queue.pending = None;
+                            debug!(%error, "Cannot encode deferred display resize, using local scaling");
+                            break 'pending_resize;
+                        }
                         Err(error) if request.layout.is_some() => {
                             resize_queue.pending = None;
                             if !report_rejected_monitor_layout(output_event_sender, close_receiver, &error).await? {
@@ -7382,6 +7449,10 @@ async fn active_session(
                     }
                 }
                 None if resize_queue.drop_metadata_only(&request, (image.width(), image.height())) => {}
+                None if resize_queue.keeps_connection(&request) => {
+                    resize_queue.pending = None;
+                    debug!("Display Control is unavailable, using local scaling");
+                }
                 None => {
                     debug!("Reconnecting because Display Control is unavailable");
                     return Ok(request.reconnect_with_new_size(DisplayResizeFallbackReason::DisplayControlUnavailable));
@@ -8140,6 +8211,60 @@ mod tests {
             })
             .disables_pnp()
         );
+    }
+
+    // oracle: mutant treating a silent Display Control channel as an interrupted activation.
+    #[test]
+    fn local_scaling_waits_for_late_capabilities_and_promotes_the_last_size_after_a_timeout() {
+        let mut queue = ResizeQueue {
+            fallback: ResizeFallback::ScaleLocally,
+            ..ResizeQueue::default()
+        };
+        let size = (800, 600);
+        queue.defer(resize_request(1024, 768));
+        queue.defer(resize_request(1280, 720));
+        assert!(queue.deadline().is_none());
+        let late = tokio::time::Instant::now() + DISPLAY_CONTROL_READY_TIMEOUT;
+        assert_eq!(queue.timed_out_request(late, size), None);
+        let first = queue.pending_request(size).unwrap();
+        assert_eq!(first, resize_request(1280, 720));
+        queue.mark_in_flight(first, size);
+        let deadline = queue.deadline().expect("an interrupted activation must still time out");
+        queue.defer(resize_request(1440, 900));
+        assert_eq!(queue.timed_out_request(deadline, size), None);
+        assert!(queue.in_flight.is_none());
+        assert_eq!(queue.pending_request(size), Some(resize_request(1440, 900)));
+        assert!(queue.deadline().is_none());
+    }
+
+    // oracle: spec MS-RDPEDISP §3.2.5.2 limits a single monitor to the server's maximum area.
+    #[test]
+    fn fitted_single_monitor_size_controls_completion_and_duplicate_detection() {
+        let caps = DisplayControlCapabilities::new(1, 1280, 720).unwrap();
+        let mut request = resize_request(2560, 1440);
+        let fitted = request.fit(&caps).unwrap();
+        assert_eq!(fitted.desktop_size(), (1280, 720));
+        assert_eq!(request, resize_request(1280, 720));
+        let mut queue = ResizeQueue::default();
+        queue.mark_in_flight(request.clone(), (800, 600));
+        assert!(queue.completed((1280, 720)));
+        assert!(queue.asks_for_current_layout(&request, (1280, 720)));
+        queue.mark_in_flight(request, (1280, 720));
+        assert!(queue.deadline().is_none());
+    }
+
+    // oracle: mutant reconnecting on a rejected single monitor or suppressing a topology change.
+    #[test]
+    fn local_scaling_is_opt_in_and_only_handles_single_monitor_resizes() {
+        let caps = DisplayControlCapabilities::new(1, 100, 100).unwrap();
+        let mut request = resize_request(1280, 720);
+        assert!(request.fit(&caps).is_err());
+        let mut queue = ResizeQueue::default();
+        assert!(!queue.keeps_connection(&request));
+        queue.fallback = ResizeFallback::ScaleLocally;
+        assert!(queue.keeps_connection(&request));
+        let layout = DisplayControlMonitorLayout::new_single_primary_monitor(1280, 720, None, None).unwrap();
+        assert!(!queue.keeps_connection(&ResizeRequest::from_layout(layout)));
     }
 
     // oracle: a scale change can complete without a new framebuffer.
