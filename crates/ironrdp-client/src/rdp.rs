@@ -14,6 +14,8 @@ use std::sync::Arc;
 use std::sync::mpsc as std_mpsc;
 use std::time::Instant;
 
+use ironrdp_cfg::PropertySetExt as _;
+
 #[cfg(feature = "clipboard")]
 use ironrdp_cliprdr::backend::ClipboardMessage;
 #[cfg(feature = "clipboard")]
@@ -880,6 +882,7 @@ pub struct RdpInputSender {
     clipboard_sender: mpsc::UnboundedSender<RdpInputEvent>,
     close_sender: watch::Sender<bool>,
     graceful_close_sender: watch::Sender<bool>,
+    output_suppression: watch::Sender<bool>,
     #[cfg(feature = "rdpdr")]
     rdpdr_drive_hotplug_available: Arc<AtomicBool>,
     session_status: Arc<SessionStatus>,
@@ -917,6 +920,7 @@ impl RdpInputSender {
                 clipboard_sender,
                 close_sender,
                 graceful_close_sender,
+                output_suppression: watch::Sender::new(false),
                 #[cfg(feature = "rdpdr")]
                 rdpdr_drive_hotplug_available: Arc::new(AtomicBool::new(false)),
                 session_status: Arc::default(),
@@ -926,6 +930,22 @@ impl RdpInputSender {
             close_receiver,
             graceful_close_receiver,
         )
+    }
+
+    /// Ask the server to pause screen updates while the desktop is hidden.
+    ///
+    /// The latest visibility survives activation and reconnect independently of
+    /// ordinary input backpressure. Audio, other channels and input stay active.
+    /// Restoring output also requests a repaint of the whole current desktop.
+    /// Servers without Suppress Output support keep sending updates.
+    pub fn set_output_suppressed(&self, suppressed: bool) {
+        self.output_suppression.send_if_modified(|current| {
+            if *current == suppressed {
+                return false;
+            }
+            *current = suppressed;
+            true
+        });
     }
 
     /// Attempts to enqueue ordinary input without blocking the calling thread.
@@ -1472,6 +1492,25 @@ impl RdpClient {
     #[must_use]
     pub fn with_shared_framebuffer(mut self, framebuffer: SharedFramebuffer) -> Self {
         self.framebuffer = Some(framebuffer);
+        self
+    }
+
+    /// Use the single-monitor geometry available once the native window opens
+    /// for the first connection and subsequent reconnects. A configured monitor
+    /// topology takes precedence. The scale is a percentage in the range 100–500.
+    #[must_use]
+    pub fn with_initial_display(mut self, width: u16, height: u16, scale_factor: u32) -> Self {
+        if self.config.connector.monitor_layout.is_none() {
+            if width != 0 && height != 0 {
+                self.config.connector.desktop_size = ironrdp_connector::DesktopSize { width, height };
+                self.config.properties.set_desktop_width(width);
+                self.config.properties.set_desktop_height(height);
+            }
+            if (100..=500).contains(&scale_factor) {
+                self.config.connector.desktop_scale_factor = scale_factor;
+                self.config.properties.set_desktop_scale_factor(scale_factor);
+            }
+        }
         self
     }
 
@@ -2095,6 +2134,12 @@ impl RdpClient {
                     }
                 }
                 Ok(RdpControlFlow::TransportFailure(error)) => {
+                    // The UDP tunnel can close before the TCP disconnect reply.
+                    // A local close owns this teardown, including races with retries.
+                    if *self.graceful_close_receiver.borrow() || *self.close_receiver.borrow() {
+                        self.emit_user_initiated_termination();
+                        break;
+                    }
                     if self
                         .try_auto_reconnect(
                             auto_reconnect_policy,
@@ -5476,6 +5521,11 @@ async fn active_session(
     let mut resize_queue = ResizeQueue::default();
     let mut rail_queue_release_deadline = None;
     let mut graceful_shutdown_sent = false;
+    let mut visibility = input_sender.output_suppression.subscribe();
+    // A request can predate activation, or survive an auto-reconnect.
+    visibility.mark_changed();
+    let mut output_suppressed = false;
+    let mut reassert_visibility = false;
     let mut post_logon_redraw_requested = false;
     let mut pending_udp_payload: Option<Vec<u8>> = None;
     let mut announced_transport = None;
@@ -5594,6 +5644,19 @@ async fn active_session(
                     };
                     ActiveSessionIteration::outputs(outputs)
                 }
+                _ = visibility.changed(), if !graceful_shutdown_sent => {
+                    let requested = *visibility.borrow_and_update();
+                    let refresh = core::mem::take(&mut reassert_visibility) && requested;
+                    if suppress_output_support && (requested != output_suppressed || refresh) {
+                        let resume = (!requested).then_some(framebuffer_size);
+                        let frame = active_stage.encode_suppress_output(resume)?;
+                        output_suppressed = requested;
+                        debug!(suppressed = requested, "Updating server display visibility");
+                        ActiveSessionIteration::outputs(vec![ActiveStageOutput::ResponseFrame(frame)])
+                    } else {
+                        ActiveSessionIteration::outputs(Vec::new())
+                    }
+                }
                 frame = reader.read_pdu(), if !defer_read => {
                     let (action, payload) = match frame {
                         Ok(frame) => frame,
@@ -5673,7 +5736,7 @@ async fn active_session(
                         }
                         *reconnect_attempt = 0;
                     }
-                    if active_stage.take_bitmap_recovery_request() {
+                    if active_stage.take_bitmap_recovery_request() && !output_suppressed {
                         let redraw_frames = active_stage.request_full_redraw(
                             image.width(),
                             image.height(),
@@ -6654,7 +6717,7 @@ async fn active_session(
                     }
                 }
                 ActiveStageOutput::SaveSessionInfo { logon_complete: true } => {
-                    if !post_logon_redraw_requested && !graceful_shutdown_sent {
+                    if !post_logon_redraw_requested && !graceful_shutdown_sent && !output_suppressed {
                         post_logon_redraw_requested = true;
                         let redraw_frames = active_stage.request_full_redraw(
                             image.width(),
@@ -6889,6 +6952,11 @@ async fn active_session(
                             }
                             refresh_rect_support = reactivated_refresh_rect_support;
                             suppress_output_support = reactivated_suppress_output_support;
+                            // A resized desktop starts a new activation. Reassert a
+                            // hidden window even if its visibility never changed.
+                            output_suppressed &= suppress_output_support;
+                            reassert_visibility = true;
+                            visibility.mark_changed();
                             break 'activation_seq;
                         }
                     }
@@ -7772,6 +7840,40 @@ mod tests {
             .expect("test configuration should build")
     }
 
+    // oracle: the effective property set and the connector must always describe the same desktop.
+    #[test]
+    fn initial_display_updates_the_connector_and_its_properties() {
+        let config = test_config_builder().build().unwrap();
+        let (sender, _) = crate::output_channel::output_channel(1);
+        let client = RdpClient::new(config, sender).with_initial_display(2560, 1440, 150);
+        let connector = client.config.connector();
+        let properties = client.config.properties();
+        assert_eq!(connector.desktop_size.width, 2560);
+        assert_eq!(connector.desktop_size.height, 1440);
+        assert_eq!(connector.desktop_scale_factor, 150);
+        assert_eq!(properties.desktop_width().unwrap(), Some(2560));
+        assert_eq!(properties.desktop_height().unwrap(), Some(1440));
+        assert_eq!(properties.desktop_scale_factor().unwrap(), Some(150));
+    }
+
+    // oracle: visibility must survive a missing subscriber and a full event queue.
+    #[test]
+    fn display_visibility_coalesces_across_activation_and_backpressure() {
+        let (sender, _input) = RdpInputSender::channel(1);
+        let _permit = sender.try_reserve().unwrap();
+        sender.set_output_suppressed(true);
+        let mut state = sender.output_suppression.subscribe();
+        assert!(*state.borrow_and_update());
+        sender.set_output_suppressed(true);
+        assert!(!state.has_changed().unwrap());
+        sender.set_output_suppressed(false);
+        sender.set_output_suppressed(true);
+        sender.set_output_suppressed(false);
+        assert!(state.has_changed().unwrap());
+        assert!(!*state.borrow_and_update());
+        assert!(!*sender.output_suppression.subscribe().borrow());
+    }
+
     fn resize_request(width: u16, height: u16) -> ResizeRequest {
         ResizeRequest {
             width,
@@ -8366,6 +8468,17 @@ mod tests {
         assert_eq!(factory.builds.load(Ordering::SeqCst), 1);
     }
 
+    // oracle: MS-RDPEFS 3.1.3 requires an initial Device List Announce even
+    // when a printer or drive must wait until the User Logged On PDU.
+    #[cfg(feature = "rdpdr")]
+    fn assert_empty_initial_device_list(messages: &[SvcMessage]) {
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            messages[0].encode_unframed_pdu().expect("initial device list"),
+            [0x72, 0x44, 0x41, 0x44, 0, 0, 0, 0]
+        );
+    }
+
     #[cfg(feature = "rdpdr")]
     #[test]
     fn printer_only_rdpdr_product_attaches_the_channel() {
@@ -8405,8 +8518,8 @@ mod tests {
                 .expect("encode server capability"),
             )
             .expect("process server capability");
-        assert!(
-            rdpdr
+        assert_empty_initial_device_list(
+            &rdpdr
                 .process(
                     &encode_vec(&RdpdrPdu::VersionAndIdPdu(VersionAndIdPdu {
                         version_major: 1,
@@ -8416,8 +8529,7 @@ mod tests {
                     }))
                     .expect("encode client ID confirm"),
                 )
-                .expect("process client ID confirm")
-                .is_empty()
+                .expect("process client ID confirm"),
         );
 
         let announcements = rdpdr
@@ -8891,11 +9003,10 @@ mod tests {
             client_id,
             kind: VersionAndIdPduKind::ServerClientIdConfirm,
         });
-        assert!(
-            rdpdr
+        assert_empty_initial_device_list(
+            &rdpdr
                 .process(&encode_vec(&client_confirm).expect("encode client ID confirm"))
-                .expect("process client ID confirm")
-                .is_empty()
+                .expect("process client ID confirm"),
         );
         let announcements = rdpdr
             .process(&encode_vec(&RdpdrPdu::UserLoggedon).expect("encode user logged on"))
@@ -8912,11 +9023,9 @@ mod tests {
         assert_eq!(u32::from_le_bytes(wire[4..8].try_into().expect("device count")), 1);
         assert_eq!(u32::from_le_bytes(wire[12..16].try_into().expect("device ID")), 42);
 
-        let expected_name = "fixtures"
-            .encode_utf16()
-            .chain(core::iter::once(0))
-            .flat_map(u16::to_le_bytes)
-            .collect::<Vec<_>>();
+        // The drive encoder follows Windows and FreeRDP's NUL-terminated
+        // 8-bit device-data representation (see DeviceAnnounce::new_drive).
+        let expected_name = b"fixtures\0";
         assert_eq!(
             usize::try_from(u32::from_le_bytes(wire[24..28].try_into().expect("device data length")))
                 .expect("device data length fits usize"),
