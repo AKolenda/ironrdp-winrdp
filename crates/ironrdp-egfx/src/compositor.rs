@@ -2931,14 +2931,15 @@ mod tests {
     fn partially_visible_desktop(visible: bool) -> Compositor {
         let mut c = Compositor::default();
         c.reset(8, 4);
-        c.create_surface(1, 2, 1);
+        c.create_surface(1, 3, 1);
         c.create_surface(2, 3, 2);
         c.map_surface(1, 8, 0);
         c.end_frame();
         drop(c.drain_output_views());
+        // Leave a gap so the desktop tile coalescer cannot join these paints.
         for _ in 0..16 {
             c.record_dirty(1, 0, 0, 1, 1);
-            c.record_dirty(1, 1, 0, 1, 1);
+            c.record_dirty(1, 2, 0, 1, 1);
         }
         if visible {
             c.map_surface(2, 2, 1);
@@ -2953,7 +2954,7 @@ mod tests {
         assert_eq!(c.frame.len(), 32);
         c.end_frame();
         assert_eq!(c.committed.capacity(), 0);
-        assert_eq!(c.allocated_bytes, 32);
+        assert_eq!(c.allocated_bytes, 36);
         assert!(c.drain_output_views().next().is_none());
     }
 
@@ -2963,7 +2964,7 @@ mod tests {
         let mut c = partially_visible_desktop(true);
         assert_eq!(c.frame.len(), 33);
         c.end_frame();
-        assert_eq!(c.allocated_bytes, 32 + 24);
+        assert_eq!(c.allocated_bytes, 36 + 24);
         assert!(c.committed.capacity() * size_of::<DirtyRegion>() <= 24);
         {
             let mut views = c.drain_output_views();
@@ -2972,7 +2973,7 @@ mod tests {
             assert!(matches!(visible.data, Cow::Borrowed(_)));
             assert!(views.next().is_none());
         }
-        assert_eq!(c.allocated_bytes, 32);
+        assert_eq!(c.allocated_bytes, 36);
     }
 
     // oracle: mutant clearing the length of a discarded frame without releasing its allocation.
