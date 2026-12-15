@@ -21,7 +21,7 @@
 //! framing from MS-RDPEUDP2 Section 2.2.1.3.
 
 use crate::time::MonotonicInstant;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::VecDeque;
 #[cfg(not(feature = "std"))]
 use alloc::{vec, vec::Vec};
 use core::time::Duration;
@@ -418,6 +418,10 @@ pub struct RdpeudpConnection {
 
     /// Next `snCoded` for a version 1/2 Source Packet (MS-RDPEUDP 3.1.5.1.4).
     v1_next_coded: u32,
+    /// First Source Packet the peer has not confirmed via an AckOfAcks.
+    /// Retired, contiguous slots above this floor still belong in subsequent
+    /// ACK vectors, but their payloads and slot metadata can be freed.
+    v1_ack_floor: u64,
     /// Datagrams sent since the last `RDPUDP_ACK_OF_ACKVECTOR_HEADER` (MS-RDPEUDP 2.2.2.6).
     v1_since_ack_of_acks: u32,
     /// A Congestion Notification was seen; the next Source Packet must carry CWR (MS-RDPEUDP 3.1.1.8).
@@ -436,6 +440,9 @@ struct V1Counters {
     acks_sent: u64,
     datagrams_in: u64,
     data_in: u64,
+    duplicates: u64,
+    out_of_order: u64,
+    window_drops: u64,
     data_out: u64,
 }
 
@@ -452,6 +459,12 @@ pub struct V1Stats {
     pub acks_sent: u64,
     pub datagrams_in: u64,
     pub data_in: u64,
+    /// Repeated Source Packets, including retransmissions of delivered data.
+    pub duplicates: u64,
+    /// New Source Packets held until an earlier gap was filled.
+    pub out_of_order: u64,
+    /// Source Packets rejected beyond the receive window.
+    pub window_drops: u64,
     pub recv_base: u64,
     pub recv_highest: u64,
     pub recv_reorder: usize,
@@ -644,6 +657,7 @@ impl RdpeudpConnection {
             remote_timestamp_ref: 0,
             wire_buf: Vec::with_capacity(1400),
             v1_next_coded: 0,
+            v1_ack_floor: 0,
             v1_since_ack_of_acks: 0,
             v1_cwr_pending: false,
             v1_last_cn_reaction: None,
@@ -1026,6 +1040,9 @@ impl RdpeudpConnection {
             acks_sent: self.v1_stats.acks_sent,
             datagrams_in: self.v1_stats.datagrams_in,
             data_in: self.v1_stats.data_in,
+            duplicates: self.v1_stats.duplicates,
+            out_of_order: self.v1_stats.out_of_order,
+            window_drops: self.v1_stats.window_drops,
             recv_base: recv_window.base_seq(),
             recv_highest: recv_window.highest_seq(),
             recv_reorder: recv_window.reorder_buf_len(),
@@ -1443,6 +1460,7 @@ impl RdpeudpConnection {
         };
         if let WireFormat::V1 { .. } = params.wire {
             self.v1_next_coded = params.local_isn.wrapping_add(1);
+            self.v1_ack_floor = remote_initial_data_seq;
         }
 
         debug!(
@@ -2420,50 +2438,41 @@ impl RdpeudpConnection {
         let reference = send_window.next_channel_seq().saturating_sub(1);
         let highest_seen = seq::reconstruct_seq32(header.sn_source_ack, reference);
 
-        let mut acked: Vec<(u64, bool, MonotonicInstant)> = Vec::new();
-        if let Some(vector) = ack_vector {
-            // Index the window once and look each represented sequence up:
-            // a decoded vector can name 2048 * 64 sequences, and scanning the
-            // window afresh for every one would let a small datagram cost
-            // span * window comparisons.
-            let pending: BTreeMap<u64, (u64, bool, MonotonicInstant)> = send_window
-                .pending_entries()
-                .map(|e| (e.channel_seq, (e.data_seq, e.transmit_count == 1, e.sent_at)))
-                .collect();
-            // Nothing below the lowest pending sequence can be newly
-            // acknowledged, so the walk ends there whatever the vector says.
-            let floor = pending.keys().next().copied();
-            let mut current = Some(highest_seen);
-            'elements: for element in &vector.elements {
-                // Windows encodes a run of n datagrams as n - 1 (an element of 0x00
-                // acknowledges exactly one), which 2.2.2.7.1's prose leaves open.
-                for _ in 0..=element.length {
-                    let Some(source_seq) = current else {
-                        break 'elements;
-                    };
-                    if floor.is_none_or(|floor| source_seq < floor) {
-                        break 'elements;
-                    }
-                    if element.state.is_received() {
-                        if let Some(entry) = pending.get(&source_seq) {
-                            acked.push(*entry);
-                        }
-                    }
-                    current = source_seq.checked_sub(1);
-                }
-            }
+        if send_window.is_empty() && !self.reliability.has_pending() {
+            return;
         }
 
-        let mut newly_acked_bytes: u64 = 0;
-        let mut rtt_sample = None;
-        for (data_seq, first_transmission, sent_at) in acked {
-            if let Some(size) = send_window.mark_received(data_seq) {
-                newly_acked_bytes += u64::try_from(size).expect("packet size fits in u64");
-                if first_transmission && !delayed {
-                    rtt_sample = Some(now.duration_since(sent_at));
+        // Index the received runs, not each individual packet represented
+        // by the vector. Even a long cumulative ACK normally has one run.
+        // Windows encodes a run of n datagrams as n - 1 (0x00 means one).
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        let mut high = highest_seen;
+        for element in ack_vector.into_iter().flat_map(|vector| &vector.elements) {
+            let low = high.saturating_sub(u64::from(element.length));
+            if element.state.is_received() {
+                if let Some((start, _)) = ranges
+                    .last_mut()
+                    .filter(|(start, _)| high.checked_add(1) == Some(*start))
+                {
+                    *start = low;
+                } else {
+                    ranges.push((low, high));
                 }
             }
+            let Some(next) = low.checked_sub(1) else {
+                break;
+            };
+            high = next;
         }
+        let received = |source| {
+            let index = ranges.partition_point(|&(low, _)| low > source);
+            ranges.get(index).is_some_and(|&(_, high)| source <= high)
+        };
+        self.reliability.cancel_acknowledged(received);
+        let (newly_acked_bytes, first_sent) = send_window.acknowledge_sources(received);
+        let rtt_sample = first_sent
+            .filter(|_| !delayed)
+            .map(|sent_at| now.duration_since(sent_at));
 
         trace!(
             source_seq = highest_seen,
@@ -2513,11 +2522,10 @@ impl RdpeudpConnection {
         };
         let reference = recv_window.highest_seq();
         let reset = seq::reconstruct_seq32(ack_of_acks.reset_seq_num, reference);
-        // `snResetSeqNum` is a Source sequence number the peer has seen us
-        // acknowledge, so it cannot run ahead of what we have received. One
-        // that does would push the window base into the future and leave every
-        // later Source Packet below it; drop it instead.
-        if reset > reference {
+        // A reset must not skip an unresolved gap, even when we already
+        // buffered later packets. Doing so would reject the missing packet
+        // on arrival and strand the entire reliable stream.
+        if reset >= recv_window.next_channel_seq() {
             debug!(
                 reset_seq = reset,
                 highest_seq = reference,
@@ -2526,7 +2534,8 @@ impl RdpeudpConnection {
             return;
         }
         trace!(reset_seq = reset, "Received v1 AckOfAcks");
-        recv_window.advance_base(reset.saturating_add(1));
+        self.v1_ack_floor = self.v1_ack_floor.max(reset.saturating_add(1));
+        recv_window.advance_base(self.v1_ack_floor);
     }
 
     /// MS-RDPEUDP 3.1.5.3.3: accept in-window Source Packets, deliver in order,
@@ -2540,13 +2549,24 @@ impl RdpeudpConnection {
         let source_seq = seq::reconstruct_seq32(data.header.sn_source_start, reference);
         trace!(source_seq, len = data.payload.len(), "Received v1 data packet");
 
-        if !recv_window.receive(source_seq, source_seq, data.payload) {
+        if recv_window.receive(source_seq, source_seq, data.payload) {
+            self.v1_stats.data_in += 1;
+            if source_seq > recv_window.next_channel_seq() {
+                self.v1_stats.out_of_order += 1;
+            }
+            for chunk in recv_window.drain_ordered() {
+                self.pending_events.push_back(Event::DataReceived(chunk));
+            }
+        } else if source_seq > reference {
+            self.v1_stats.window_drops += 1;
             return;
-        }
-        self.v1_stats.data_in += 1;
-
-        for chunk in recv_window.drain_ordered() {
-            self.pending_events.push_back(Event::DataReceived(chunk));
+        } else {
+            self.v1_stats.duplicates += 1;
+            if source_seq < self.v1_ack_floor {
+                return;
+            }
+            // Our last ACK may have been lost. Answer the retransmission
+            // without delivering its payload again.
         }
 
         self.ack_pending = true;
@@ -2560,8 +2580,19 @@ impl RdpeudpConnection {
         let params = self.params.as_ref()?;
         let recv_window = self.recv_window.as_ref()?;
 
+        // MS-RDPEUDP 3.1.1.4: ACKs are cumulative. The active window only
+        // retains slots back to the first unresolved gap. Include the prefix
+        // below it until the sender confirms it, without pinning those slots.
+        // The element limit below bounds the work even without an AckOfAcks.
+        let mut prefix = recv_window.base_seq().saturating_sub(self.v1_ack_floor);
+        let mut runs = recv_window.ack_vector();
+        if let Some((true, count)) = runs.first_mut() {
+            *count += prefix;
+            prefix = 0;
+        }
+
         let mut elements: Vec<V1AckVectorElement> = Vec::new();
-        'runs: for (received, count) in recv_window.ack_vector().into_iter().rev() {
+        'runs: for (received, count) in runs.into_iter().rev().chain([(true, prefix)]) {
             let mut remaining = count;
             while remaining > 0 {
                 if elements.len() >= V1_ACK_VECTOR_MAX_ELEMENTS {
@@ -2615,6 +2646,7 @@ impl RdpeudpConnection {
         let cumulative = send_window
             .pending_entries()
             .map(|entry| entry.channel_seq)
+            .chain(self.reliability.lowest_pending())
             .min()
             .unwrap_or_else(|| send_window.next_channel_seq())
             .saturating_sub(1);
@@ -3150,6 +3182,40 @@ mod v1_tests {
             .and_then(|t| decode::<V1Datagram>(&t.contents).ok())
             .is_some_and(|d| d.data.is_some());
         assert!(!retransmit, "nothing left to retransmit");
+    }
+
+    #[test]
+    fn a_late_ack_cancels_a_queued_but_unsent_retransmission() {
+        let mut conn = established(2);
+        conn.send(b"hello".to_vec()).unwrap();
+        let _ = conn.poll_transmit(at(30)).unwrap();
+        conn.handle_timeout(at(1_030));
+        assert!(conn.reliability.has_pending());
+
+        let mut ack = server_datagram(LOCAL_ISN + 1, &[(true, 1)], None);
+        conn.handle_datagram(&mut ack, at(1_031)).unwrap();
+        assert!(!conn.reliability.has_pending());
+        assert_eq!(conn.v1_stats().unwrap().retransmits, 0);
+    }
+
+    // oracle: MS-RDPEUDP 3.1.1.4, descending runs from snSourceAck.
+    // Repeating a selective ACK must not free the hole or count its
+    // neighboring bytes twice, even when two received runs are adjacent.
+    #[test]
+    fn selective_source_acks_keep_only_the_missing_payload_in_flight() {
+        let mut conn = established(2);
+        for n in 1..=5 {
+            conn.send(vec![0xaa; n]).unwrap();
+            let _ = conn.poll_transmit(at(30)).unwrap();
+        }
+        for time in [40, 41] {
+            let mut ack = server_datagram(LOCAL_ISN + 5, &[(true, 1), (true, 1), (false, 1), (true, 2)], None);
+            conn.handle_datagram(&mut ack, at(time)).unwrap();
+            assert_eq!(conn.send_window.as_ref().unwrap().bytes_in_flight(), 3);
+        }
+        let mut ack = server_datagram(LOCAL_ISN + 5, &[(true, 5)], None);
+        conn.handle_datagram(&mut ack, at(42)).unwrap();
+        assert!(conn.send_window.as_ref().unwrap().is_empty());
     }
 
     #[test]

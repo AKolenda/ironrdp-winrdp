@@ -536,6 +536,16 @@ pub async fn connect_udp(config: UdpTransportConfig) -> Result<UdpTransport, Udp
         UdpTransportError::socket("connect udp", error)
     })?;
 
+    // Leave room for a burst of graphics data while the application is
+    // decoding. Only adjust sockets we created. System limits may cap the
+    // request, and the transport must still work with the default buffer.
+    const RECEIVE_BUFFER: usize = 1 << 20;
+    let sock = socket2::SockRef::from(&socket);
+    if sock.recv_buffer_size().is_ok_and(|size| size < RECEIVE_BUFFER) {
+        if let Err(error) = sock.set_recv_buffer_size(RECEIVE_BUFFER) {
+            debug!(%error, "Could not enlarge the UDP receive buffer");
+        }
+    }
     connect_udp_with_socket(config, socket).await
 }
 

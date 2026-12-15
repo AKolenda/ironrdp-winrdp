@@ -3539,6 +3539,7 @@ dependencies = [
  "rcgen",
  "rstest",
  "sha2 0.10.9",
+ "socket2 0.6.7",
  "tokio",
  "tokio-rustls",
  "tracing",

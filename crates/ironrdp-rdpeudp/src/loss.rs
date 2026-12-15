@@ -132,6 +132,8 @@ impl Default for LossDetector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(feature = "std"))]
+    use alloc::vec;
 
     fn now() -> MonotonicInstant {
         MonotonicInstant::from_millis(0)

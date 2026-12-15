@@ -45,6 +45,7 @@ ironrdp-tls = { path = "../ironrdp-tls", version = "0.3.1", default-features = f
 bytes = "1"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] } # public
 sha2 = "0.10"
+socket2 = "0.6"
 # Mirrors `ironrdp-tls`: rustls is reached through `tokio_rustls::rustls` rather
 # than declared separately. The crypto provider is not bundled, so the process
 # default must be installed before connecting.

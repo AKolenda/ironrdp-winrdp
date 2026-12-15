@@ -145,6 +145,8 @@ impl Default for TimerTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(feature = "std"))]
+    use alloc::{vec, vec::Vec};
 
     fn instant_at(ms: u64) -> MonotonicInstant {
         MonotonicInstant::from_millis(ms)

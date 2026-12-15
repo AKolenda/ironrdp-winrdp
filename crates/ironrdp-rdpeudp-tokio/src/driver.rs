@@ -407,6 +407,18 @@ impl<S: DatagramIo> Driver<S> {
 
 impl<S: DatagramIo> Drop for Driver<S> {
     fn drop(&mut self) {
+        if let Some(stats) = self.conn.v1_stats() {
+            info!(
+                data_in = stats.data_in,
+                duplicates = stats.duplicates,
+                out_of_order = stats.out_of_order,
+                window_drops = stats.window_drops,
+                data_out = stats.data_out,
+                retransmits = stats.retransmits,
+                srtt_ms = stats.srtt_ms,
+                "RDP-UDP stats"
+            );
+        }
         if self.stream_released {
             return;
         }

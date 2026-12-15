@@ -79,6 +79,18 @@ impl ReliabilityController {
         !self.queue.is_empty()
     }
 
+    /// A Source Packet awaiting retransmission is still unacknowledged,
+    /// even though its old transmission has left the send window.
+    pub(crate) fn lowest_pending(&self) -> Option<u64> {
+        self.queue.iter().map(|entry| entry.channel_seq).min()
+    }
+
+    /// A late MS-RDPEUDP ACK can arrive between loss detection and the
+    /// retransmission. Suppress those retries before they use wire capacity.
+    pub(crate) fn cancel_acknowledged(&mut self, received: impl Fn(u64) -> bool) {
+        self.queue.retain(|entry| !received(entry.channel_seq));
+    }
+
     /// Number of entries in the queue.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
@@ -108,6 +120,8 @@ impl Default for ReliabilityController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(feature = "std"))]
+    use alloc::vec;
 
     #[test]
     fn new_is_empty() {
