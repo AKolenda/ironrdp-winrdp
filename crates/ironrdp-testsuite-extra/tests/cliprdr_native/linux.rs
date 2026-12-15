@@ -584,15 +584,15 @@ fn multiline_text_keeps_blank_lines_and_non_bmp_characters_in_both_directions() 
     os.lock()
         .unwrap()
         .data
-        .insert(TEXT.into(), "a\n\n🧪\r\nb\0hidden".as_bytes().to_vec());
+        .insert(TEXT.into(), "a\n\n\u{1f9ea}\r\nb\0hidden".as_bytes().to_vec());
     worker.handle(Command::RenderLocal(ClipboardFormatId::CF_UNICODETEXT));
     assert!(
-        matches!(recorder.take().as_slice(), [ClipboardMessage::SendFormatData(response)] if response.to_unicode_string().unwrap() == "a\r\n\r\n🧪\r\nb")
+        matches!(recorder.take().as_slice(), [ClipboardMessage::SendFormatData(response)] if response.to_unicode_string().unwrap() == "a\r\n\r\n\u{1f9ea}\r\nb")
     );
     remote(&mut worker, &[ClipboardFormatId::CF_UNICODETEXT]);
     let result = paste(&mut worker, &os, TEXT);
-    text_response(&mut worker, "a\r\n\r\n🧪\r\nb\0hidden");
-    assert_eq!(result.recv().unwrap().unwrap(), "a\n\n🧪\nb".as_bytes());
+    text_response(&mut worker, "a\r\n\r\n\u{1f9ea}\r\nb\0hidden");
+    assert_eq!(result.recv().unwrap().unwrap(), "a\n\n\u{1f9ea}\nb".as_bytes());
 }
 
 // oracle: a malformed character is a replacement character, not a failed paste.

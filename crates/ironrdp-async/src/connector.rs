@@ -204,11 +204,12 @@ where
     };
 
     debug!(steps, "Completed parallel transport setup");
-    let response = result.as_ref().cloned().unwrap_or_else(|_| {
-        ironrdp_connector::MultitransportResult::Failure(
+    let response = result
+        .as_ref()
+        .cloned()
+        .unwrap_or(ironrdp_connector::MultitransportResult::Failure(
             ironrdp_pdu::rdp::multitransport::MultitransportResponsePdu::E_ABORT,
-        )
-    });
+        ));
     buf.clear();
     let sent = match reply.encode(response, buf) {
         Ok(written) => single_sequence_step_write(framed, buf, written).await,

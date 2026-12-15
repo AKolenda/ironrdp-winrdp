@@ -193,7 +193,7 @@ impl AudioInputQueue {
             }
         }
         packets.push_back(AudioInputPacket {
-            channel: channel.clone(),
+            channel: Weak::clone(channel),
             kind,
             queued: Instant::now(),
             batch,
