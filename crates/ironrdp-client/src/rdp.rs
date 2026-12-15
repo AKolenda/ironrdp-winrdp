@@ -3499,6 +3499,22 @@ pub(crate) type UpgradedFramed = ironrdp_tokio::TokioFramed<Box<dyn AsyncReadWri
 // mstsc's input handler reads this threshold from the `EventsAtOnce` property, whose default is 10.
 const INPUT_BATCH_EVENT_LIMIT: usize = 10;
 
+/// Decoding another ready graphics PDU can take longer than a display
+/// refresh. Give input that arrived during the last decode a chance to go
+/// out first. Always re-enable reads on the following turn so a stream of
+/// pointer movement cannot block transport progress.
+#[derive(Default)]
+struct InputPriority {
+    deferred_read: bool,
+}
+
+impl InputPriority {
+    fn defer_read(&mut self, input: &mpsc::Receiver<RdpInputEvent>) -> bool {
+        self.deferred_read = !self.deferred_read && !input.is_empty();
+        self.deferred_read
+    }
+}
+
 struct FastPathInputBatcher {
     interval: Duration,
     last_send: tokio::time::Instant,
@@ -5454,6 +5470,7 @@ async fn active_session(
     let mut last_input = now;
     let mut last_mouse_pos = (desktop_size.width / 2, desktop_size.height / 2);
     let mut input_batcher = FastPathInputBatcher::new(input_send_interval, now);
+    let mut input_priority = InputPriority::default();
     let mut fake_events_interval =
         fake_events_interval.map(|interval| tokio::time::interval(core::cmp::max(interval, Duration::from_secs(1))));
     let mut resize_queue = ResizeQueue::default();
@@ -5561,6 +5578,8 @@ async fn active_session(
                     "reliable UDP tunnel closed"
                 )));
             }
+            // Close signals, timers, audio and channel responses stay eligible.
+            let defer_read = !graceful_shutdown_sent && input_priority.defer_read(input_event_receiver);
             tokio::select! {
                 _ = close_receiver.changed() => {
                     break 'outer GracefulDisconnectReason::UserInitiated;
@@ -5575,7 +5594,7 @@ async fn active_session(
                     };
                     ActiveSessionIteration::outputs(outputs)
                 }
-                frame = reader.read_pdu() => {
+                frame = reader.read_pdu(), if !defer_read => {
                     let (action, payload) = match frame {
                         Ok(frame) => frame,
                         // A server may acknowledge the shutdown request by closing the transport
@@ -5680,7 +5699,7 @@ async fn active_session(
                     {
                         core::future::pending::<Option<Vec<u8>>>().await
                     }
-                } => {
+                }, if !defer_read => {
                     match udp_payload {
                     None => {
                         if active_stage.reliable_udp_dvc_tunnel_in_use() {
@@ -7463,6 +7482,28 @@ mod tests {
             x_position: x,
             y_position: y,
         })
+    }
+
+    #[test]
+    fn queued_input_only_defers_one_network_read_at_a_time() {
+        // oracle: the local fairness rule. An empty queue or a sender
+        // reserving a slot without sending must never disable both readers.
+        let (sender, mut receiver) = RdpInputSender::channel(3);
+        let mut priority = InputPriority::default();
+        assert!(!priority.defer_read(&receiver));
+        let permit = sender.try_reserve().unwrap();
+        assert!(!priority.defer_read(&receiver));
+        permit.send(RdpInputEvent::FastPath([mouse_move(1, 1)].into_iter().collect()));
+        sender
+            .try_send(RdpInputEvent::FastPath([mouse_move(2, 2)].into_iter().collect()))
+            .unwrap();
+        assert!(priority.defer_read(&receiver));
+        receiver.try_recv().unwrap();
+        assert!(!priority.defer_read(&receiver));
+        assert!(priority.defer_read(&receiver));
+        receiver.try_recv().unwrap();
+        assert!(!priority.defer_read(&receiver));
+        assert!(!priority.defer_read(&receiver));
     }
 
     #[test]

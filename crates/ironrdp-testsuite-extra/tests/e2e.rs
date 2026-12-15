@@ -10168,6 +10168,82 @@ async fn truncated_server_frame_during_shutdown_remains_an_error() {
     assert!(result.is_err(), "a truncated server frame was reported as graceful");
 }
 
+// oracle: MS-RDPBCGR §3.2.7.1. An unexpected transport interruption
+// with an issued cookie can resume service. A local shutdown ends it.
+#[tokio::test]
+async fn client_recovers_after_the_active_transport_is_interrupted() {
+    use ironrdp_client::rdp::{AutoReconnectDecision, RdpClient, RdpOutputEvent};
+
+    with_auto_reconnect_server(false, async |server_addr, _, _display_tx| {
+        // Relay the loopback fixture unchanged. Closing the first socket
+        // pair simulates a network break without asking either end to log off.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (interrupt, interrupted) = oneshot::channel::<()>();
+        let relay = tokio::task::spawn_local(async move {
+            {
+                let (mut client, _) = listener.accept().await.unwrap();
+                let mut server = TcpStream::connect(server_addr).await.unwrap();
+                tokio::select! {
+                    done = interrupted => done.unwrap(),
+                    result = tokio::io::copy_bidirectional(&mut client, &mut server) => {
+                        panic!("initial connection ended prematurely: {result:?}");
+                    }
+                }
+            }
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut server = TcpStream::connect(server_addr).await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+        });
+        let config = shutdown_test_client_config(address, USERNAME, PASSWORD, false);
+        let (output_tx, mut output_rx) = ironrdp_client::output_channel::output_channel(64);
+        let client = RdpClient::new(config, output_tx).with_auto_reconnect(1);
+        let input = client.input_sender();
+        let client_task = tokio::task::spawn_local(client.run());
+
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !input.auto_reconnect_cookie_available() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            interrupt.send(()).unwrap();
+            let mut confirmed = false;
+            let mut resumed = false;
+            loop {
+                match output_rx.recv().await.expect("the client is running") {
+                    RdpOutputEvent::AutoReconnecting {
+                        attempt,
+                        maximum_attempts,
+                        response,
+                        ..
+                    } => {
+                        assert!(!confirmed);
+                        assert_eq!((attempt, maximum_attempts), (1, 1));
+                        response.send(AutoReconnectDecision::Continue).unwrap();
+                        confirmed = true;
+                    }
+                    RdpOutputEvent::AutoReconnected => {
+                        assert!(confirmed && !resumed);
+                        resumed = true;
+                        input.request_graceful_close();
+                    }
+                    RdpOutputEvent::Terminated(result) => {
+                        assert!(resumed, "terminated before resuming: {result:?}");
+                        assert!(matches!(result, Ok(session::GracefulDisconnectReason::UserInitiated)));
+                        break;
+                    }
+                    RdpOutputEvent::ConnectionFailure(error) => panic!("connection failed: {error:?}"),
+                    _ => {}
+                }
+            }
+            client_task.await.unwrap();
+            relay.await.unwrap();
+        })
+        .await
+        .expect("the client reconnects once and shuts down");
+    })
+    .await;
+}
+
 // oracle: spec MS-RDPBCGR §3.2.7.1 (automatic reconnection follows a network error, not a requested close).
 #[tokio::test]
 async fn client_requested_shutdown_does_not_auto_reconnect() {
