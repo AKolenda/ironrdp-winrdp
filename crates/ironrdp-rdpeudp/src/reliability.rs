@@ -97,13 +97,6 @@ impl ReliabilityController {
         self.queue.len()
     }
 
-    /// Remove an entry by channel_seq if it's no longer needed
-    /// (e.g., the receiver has since acknowledged it).
-    #[cfg(test)]
-    pub(crate) fn cancel(&mut self, channel_seq: u64) {
-        self.queue.retain(|e| e.channel_seq != channel_seq);
-    }
-
     /// Clear the entire queue.
     #[cfg(test)]
     pub(crate) fn clear(&mut self) {
@@ -200,7 +193,7 @@ mod tests {
         rc.enqueue(101, vec![0xBB]);
         rc.enqueue(102, vec![0xCC]);
 
-        rc.cancel(101);
+        rc.cancel_acknowledged(|source| source == 101);
 
         assert_eq!(rc.len(), 2);
         let entry = rc.dequeue().expect("entry");
@@ -214,7 +207,7 @@ mod tests {
         let mut rc = ReliabilityController::new();
         rc.enqueue(100, vec![0xAA]);
 
-        rc.cancel(999); // no-op
+        rc.cancel_acknowledged(|source| source == 999); // no-op
         assert_eq!(rc.len(), 1);
     }
 

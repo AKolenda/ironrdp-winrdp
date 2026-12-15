@@ -348,6 +348,17 @@ impl SendWindow {
         self.entries.front().map_or(self.next_data_seq, |entry| entry.data_seq)
     }
 
+    /// Acknowledged first transmissions, newest first. Their DataSeqNums
+    /// and Source numbers have the same order. Retries have new DataSeqNums
+    /// for old Source numbers and cannot establish that ordering.
+    pub(crate) fn acknowledged_originals(&self) -> impl Iterator<Item = u64> + '_ {
+        self.entries
+            .iter()
+            .rev()
+            .filter(|entry| entry.payload.is_none() && entry.transmit_count == 1)
+            .map(|entry| entry.data_seq)
+    }
+
     /// The highest DataSeqNum that has been acknowledged.
     ///
     /// Returns `None` if no packets have been acknowledged yet.
