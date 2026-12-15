@@ -5778,9 +5778,9 @@ async fn active_session(
                     "reliable UDP tunnel closed"
                 )));
             }
-            // UNTESTED: leave shutdown, timers, audio and channel responses eligible during a burst.
-            // Blocking them can stall close and channel work. Check each can win against pending
-            // input on a deferred turn if the select branches change.
+            // UNTESTED: graceful shutdown, timers and audio stay eligible on a deferred turn.
+            // Blocking them delays protocol work. Check that each can win against queued input,
+            // as the tests do for immediate close and clipboard channel loss.
             let defer_read = !graceful_shutdown_sent && input_priority.defer_read(input_event_receiver);
             tokio::select! {
                 _ = close_receiver.changed() => {
