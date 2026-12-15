@@ -303,6 +303,8 @@ fn submit_jobs(target: &PrintTarget, fallback_dir: &Path, spool_dir: &Path, queu
 /// Returns whether `lp` accepted the job.
 fn print(job: &FinishedJob, destination: Option<&str>) -> bool {
     let mut command = Command::new("lp");
+    // Standalone clients can also supply a password in their environment.
+    command.env_remove("RDP_PASSWORD");
     if let Some(name) = destination {
         command.arg("-d").arg(name);
     }
