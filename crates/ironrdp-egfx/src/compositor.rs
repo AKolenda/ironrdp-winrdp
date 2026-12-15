@@ -978,25 +978,43 @@ impl Compositor {
         if right <= left || bottom <= top {
             return;
         }
-        let rect = ExclusiveRectangle {
+        let mut rect = ExclusiveRectangle {
             left,
             top,
             right,
             bottom,
         };
 
-        // Repeated paints of one region are the cheap half of the amplification
-        // deferral addresses: a PDU naming the same rectangle 65,535 times collapses
-        // to a single entry. Comparing against only the previous entry keeps this
-        // O(1); it is a repeat filter, not region coalescing.
-        if let Some(last) = self.frame.last() {
-            if last.surface_id == surface_id && covers(&last.rect, &rect) {
+        // Consecutive tiles often form columns and then a complete desktop.
+        // Collapse only exact joins on one surface, without filling gaps or
+        // reordering paints across surfaces. Each prior entry is popped at
+        // most once, so processing a frame stays linear in its input count.
+        while let Some(last) = self.frame.last().filter(|last| last.surface_id == surface_id) {
+            let prev = &last.rect;
+            if covers(prev, &rect) {
                 return;
             }
+            if prev.left == rect.left
+                && prev.right == rect.right
+                && (prev.bottom == rect.top || rect.bottom == prev.top)
+            {
+                rect.top = prev.top.min(rect.top);
+                rect.bottom = prev.bottom.max(rect.bottom);
+            } else if prev.top == rect.top
+                && prev.bottom == rect.bottom
+                && (prev.right == rect.left || rect.right == prev.left)
+            {
+                rect.left = prev.left.min(rect.left);
+                rect.right = prev.right.max(rect.right);
+            } else {
+                break;
+            }
+            self.frame.pop();
+            self.release(size_of::<DirtyRegion>());
         }
 
-        // The filter above only collapses consecutive repeats, so alternating
-        // rectangles still land one entry each and the frame stays open until the
+        // Alternating disjoint rectangles still land one entry each and the
+        // frame stays open until the
         // peer sends `EndFrame`. Charging the entry puts that growth under the same
         // ceiling as the pixel buffers: `RDPGFX_POINT16` is four bytes on the wire
         // against ten resident here, so an uncharged queue would let a peer trade
@@ -1041,7 +1059,14 @@ fn pixel_data_len(width: u16, height: u16) -> Option<usize> {
 fn copy_region(src: &[u8], src_width: u16, x: u16, y: u16, w: u16, h: u16) -> Vec<u8> {
     let src_stride = usize::from(src_width) * BYTES_PER_PIXEL;
     let row_bytes = usize::from(w) * BYTES_PER_PIXEL;
-    let mut out = Vec::with_capacity(row_bytes * usize::from(h));
+    let len = row_bytes * usize::from(h);
+    if x == 0 && w == src_width {
+        let begin = usize::from(y) * src_stride;
+        if let Some(pixels) = src.get(begin..begin.saturating_add(len)) {
+            return pixels.to_vec();
+        }
+    }
+    let mut out = Vec::with_capacity(len);
     for row in 0..usize::from(h) {
         let src_y = usize::from(y) + row;
         let start = src_y * src_stride + usize::from(x) * BYTES_PER_PIXEL;
@@ -1363,6 +1388,36 @@ mod tests {
 
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].data, [0x11, 0x21, 0x31, 0x80, 0x41, 0x51, 0x61, 0xFF]);
+    }
+
+    // oracle: a surface is materialized at EndFrame. The four original paints
+    // occupy the same pixels as their union and share exactly one surface.
+    #[test]
+    fn contiguous_tile_columns_coalesce_without_repainting_holes() {
+        let mut c = Compositor::default();
+        c.reset(4, 4);
+        c.create_surface(1, 4, 4);
+        c.map_surface(1, 0, 0);
+        c.end_frame();
+        let _ = c.drain_output();
+        let before = c.allocated_bytes;
+        for (x, y, value) in [(0, 0, 1), (0, 2, 2), (2, 0, 3), (2, 2, 4)] {
+            c.apply_bitmap(1, &rect(x, y, x + 2, y + 2), &[value; 16]);
+        }
+        assert_eq!(c.frame.len(), 1);
+        assert_eq!(c.allocated_bytes, before + size_of::<DirtyRegion>());
+        c.end_frame();
+        let updates = c.drain_output();
+        assert_eq!(c.allocated_bytes, before);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].region, rect(0, 0, 4, 4));
+        let values = updates[0].data.chunks_exact(4).map(|p| p[0]).collect::<Vec<_>>();
+        assert_eq!(values, [1, 1, 3, 3, 1, 1, 3, 3, 2, 2, 4, 4, 2, 2, 4, 4]);
+
+        c.record_dirty(1, 0, 0, 1, 1);
+        c.record_dirty(1, 2, 0, 1, 1);
+        c.record_dirty(1, 3, 1, 1, 1);
+        assert_eq!(c.frame.len(), 3);
     }
 
     /// A mapped surface filled with a solid color drains one output update, in
