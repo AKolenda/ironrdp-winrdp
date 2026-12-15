@@ -1,5 +1,5 @@
-//! Streaming PCM conversion for devices that cannot open the requested
-//! capture layout. Keep the fractional clock across callbacks and packet boundaries.
+//! Streaming PCM conversion for devices that cannot open the requested capture layout.
+//! Keep the fractional clock across callbacks and packet boundaries.
 
 use cpal::StreamConfig;
 
@@ -114,7 +114,7 @@ mod tests {
         }
     }
 
-    // oracle: 48 kHz stereo -> 16 kHz mono is the mean of each six samples.
+    // oracle: reference the arithmetic mean of six samples per output at a 3:1 rate and 2:1 channel ratio.
     #[test]
     fn downmix_and_downsample_across_an_odd_callback_boundary() {
         let mut converter = Converter::new(&config(2, 48000), &config(1, 16000)).unwrap();
@@ -125,7 +125,7 @@ mod tests {
         assert_eq!(out, [5, i16::MIN]);
     }
 
-    // oracle: midpoint interpolation with both channels fed from one mono input.
+    // oracle: reference linear interpolation at the midpoint and endpoint of each mono sample interval.
     #[test]
     fn mono_capture_is_interpolated_into_both_stereo_channels() {
         let mut converter = Converter::new(&config(1, 8000), &config(2, 16000)).unwrap();
@@ -134,7 +134,22 @@ mod tests {
         assert_eq!(out, [100, 100, 100, 100, 150, 150, 200, 200, 50, 50, -100, -100]);
     }
 
-    // oracle: one second of constant-level input must yield one second at the same level.
+    // oracle: reference a box filter integrating three equal sample intervals into two equal output intervals.
+    // A group [a, b, c] yields [(2a + b) / 3, (b + 2c) / 3], independent of callback boundaries.
+    #[test]
+    fn fractional_downsampling_splits_the_middle_sample_between_output_frames() {
+        let samples = [0, 1200, 0, -1200, 600, 1200];
+        for split in 0..=samples.len() {
+            let mut converter = Converter::new(&config(1, 48000), &config(1, 32000)).unwrap();
+            let mut out = Vec::new();
+            for chunk in [&samples[..split], &samples[split..]] {
+                converter.push(chunk.iter().copied(), |s| out.push(s));
+            }
+            assert_eq!(out, [400, 400, -600, 1000], "callback boundary at {split}");
+        }
+    }
+
+    // oracle: reference constant signal of duration 1 s at the destination clock rate.
     #[test]
     fn fractional_rates_do_not_drift_or_depend_on_callback_size() {
         for (input, output) in [(44100, 48000), (48000, 44100)] {
@@ -161,7 +176,7 @@ mod tests {
         assert_eq!(out, [1, 12, 23, 34, 45, 56]);
     }
 
-    // oracle: reference a constant mono mix with no stale samples in extra lanes.
+    // oracle: reference zero extension followed by the arithmetic mean of all eight lanes.
     #[test]
     fn widening_and_mixing_microphone_channels_are_bounded() {
         let mut out = Vec::new();
