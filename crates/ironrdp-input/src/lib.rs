@@ -147,11 +147,17 @@ pub enum Operation {
     MouseMove(MousePosition),
     WheelRotations(WheelRotations),
     KeyPressed(Scancode),
+    /// A native autorepeat while a physical key remains down.
+    /// Ignore repeats received after focus loss until the next press.
+    KeyRepeated(Scancode),
     KeyReleased(Scancode),
     /// A full Pause key press and release (MS-RDPBCGR 2.2.8.1.2.2.1).
     Pause,
     /// Set the lock keys to their local state after a focus or connection change.
     Synchronize(SynchronizeFlags),
+    /// A committed text character with no corresponding physical key hold.
+    /// Emit both edges together, including both UTF-16 units for a supplementary character.
+    UnicodeText(char),
     UnicodeKeyPressed(char),
     UnicodeKeyReleased(char),
 }
@@ -323,6 +329,13 @@ impl Database {
 
                     events.push(FastPathInputEvent::KeyboardEvent(flags, scancode.code));
                 }
+                Operation::KeyRepeated(scancode) => {
+                    if self.is_key_pressed(scancode) {
+                        let mut flags = KeyboardFlags::empty();
+                        flags.set(KeyboardFlags::EXTENDED, scancode.extended);
+                        events.push(FastPathInputEvent::KeyboardEvent(flags, scancode.code));
+                    }
+                }
                 Operation::KeyReleased(scancode) => {
                     let was_pressed = self.keyboard.replace(scancode.as_idx(), false);
 
@@ -334,6 +347,15 @@ impl Database {
 
                     if was_pressed {
                         events.push(FastPathInputEvent::KeyboardEvent(flags, scancode.code));
+                    }
+                }
+                Operation::UnicodeText(character) => {
+                    let mut utf16 = [0; 2];
+                    let units = character.encode_utf16(&mut utf16);
+                    for flags in [KeyboardFlags::empty(), KeyboardFlags::RELEASE] {
+                        for &code in units.iter() {
+                            events.push(FastPathInputEvent::UnicodeKeyboardEvent(flags, code));
+                        }
                     }
                 }
                 Operation::UnicodeKeyPressed(character) => {

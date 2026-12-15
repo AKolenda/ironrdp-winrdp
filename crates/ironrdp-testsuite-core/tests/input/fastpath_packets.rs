@@ -411,7 +411,52 @@ fn fastpath_sync_event_with_undefined_flag_bits_decodes_and_retains_them() {
     );
 }
 
-// oracle: MS-RDPBCGR 2.2.8.1.2.2.1 specifies this four-event Pause
+// oracle: mutant generating a break between repeated makes or reviving a released key.
+#[test]
+fn native_repeat_preserves_a_held_extended_key_and_ignores_late_repeats() {
+    let mut db = Database::new();
+    let key = Scancode::from_u8(true, 0x4D);
+    let _ = db.apply([Operation::KeyPressed(key)]);
+    let repeated = db.apply([Operation::KeyRepeated(key), Operation::KeyRepeated(key)]);
+    assert_eq!(
+        repeated.as_slice(),
+        &[
+            FastPathInputEvent::KeyboardEvent(KeyboardFlags::EXTENDED, 0x4D),
+            FastPathInputEvent::KeyboardEvent(KeyboardFlags::EXTENDED, 0x4D),
+        ]
+    );
+    assert!(db.is_key_pressed(key));
+    let released = db.apply([Operation::KeyReleased(key), Operation::KeyRepeated(key)]);
+    assert_eq!(
+        released.as_slice(),
+        &[FastPathInputEvent::KeyboardEvent(
+            KeyboardFlags::EXTENDED | KeyboardFlags::RELEASE,
+            0x4D
+        )]
+    );
+    assert!(!db.is_key_pressed(key));
+}
+
+// oracle: reference UTF-16 code units of U+010D and U+1F600, with one release per unit.
+#[test]
+fn committed_characters_leave_no_held_keys() {
+    let mut db = Database::new();
+    let events = db.apply([Operation::UnicodeText('\u{010D}'), Operation::UnicodeText('\u{1F600}')]);
+    assert_eq!(
+        events.as_slice(),
+        &[
+            FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::empty(), 0x010D),
+            FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::RELEASE, 0x010D),
+            FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::empty(), 0xD83D),
+            FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::empty(), 0xDE00),
+            FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::RELEASE, 0xD83D),
+            FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::RELEASE, 0xDE00),
+        ]
+    );
+    assert!(db.release_all().is_empty());
+}
+
+// oracle: spec MS-RDPBCGR §2.2.8.1.2.2.1 specifies this four-event Pause
 // sequence, including EXTENDED1 on both Control events.
 #[test]
 fn pause_and_toggle_sync_do_not_release_real_control() {
