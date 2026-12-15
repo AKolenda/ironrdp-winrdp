@@ -675,8 +675,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
-    // oracle: spec MS-RDPEAI §3.2.5.3.2
-    // oracle: MS-RDPEAI §2.2.2.3. Open sets the packet size from the
+    // oracle: spec MS-RDPEAI §2.2.2.3. Open sets the packet size from the
     // recording format. initialFormat sets the encoded channel count and
     // rate. The same device stays active through a later FormatChange.
     #[test]
@@ -705,6 +704,38 @@ mod tests {
         assert!(backend.set_format(&pcm_format(2, 48_000, 16), 4));
         push_samples(&backend.sink_state, [1, 2].into_iter(), &stop);
         assert_eq!(rx.try_recv().unwrap(), [1, 0, 2, 0]);
+    }
+
+    // oracle: mutant clearing a partial packet or confirming an unusable
+    // stereo layout before checking the fixed Open packet size.
+    #[test]
+    fn a_rejected_switch_preserves_the_pending_mono_samples() {
+        let mut backend = RdpeaiCaptureBackend::new();
+        let config = stream_config(&pcm_format(1, 16_000, 16));
+        let (tx, rx) = mpsc::channel();
+        *backend.sink_state.lock().unwrap() = Some(SinkState {
+            sink: Box::new(move |bytes| tx.send(bytes).unwrap()),
+            packet_size: 6,
+            encoder: None,
+            source: config.clone(),
+            target: config,
+            converter: None,
+            pcm: Vec::new(),
+        });
+        let stop = backend.stop_signal();
+        push_samples(&backend.sink_state, [1, 2].into_iter(), &stop);
+        // Six bytes cannot hold a whole number of stereo frames.
+        let mut confirmed = false;
+        let changed = backend
+            .set_format_ordered(&pcm_format(2, 48_000, 16), 6, &mut || {
+                confirmed = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(!changed);
+        assert!(!confirmed);
+        push_samples(&backend.sink_state, [3].into_iter(), &stop);
+        assert_eq!(rx.try_recv().unwrap(), [1, 0, 2, 0, 3, 0]);
     }
 
     // oracle: reference ITU-T G.711 A-law encodes signed PCM zero as 0xD5.
