@@ -200,8 +200,7 @@ fn leftover_carried_into_a_new_framed_has_no_arrival_time() {
     );
 }
 
-#[test]
-fn multitransport_handler_error_reports_abort_and_preserves_the_error() {
+fn pending_multitransport() -> (ironrdp_async::Upgraded, ironrdp::connector::ClientConnector) {
     let mut connector = ironrdp::connector::ClientConnector::new(
         crate::e2e::default_client_config(),
         "127.0.0.1:3389".parse().unwrap(),
@@ -226,6 +225,12 @@ fn multitransport_handler_error_reports_abort_and_preserves_the_error() {
         requests_seen: 1,
         soft_sync: true,
     };
+    (upgraded, connector)
+}
+
+#[test]
+fn multitransport_handler_error_reports_abort_and_preserves_the_error() {
+    let (upgraded, connector) = pending_multitransport();
     let mut framed = Framed::<ChunkedStream>::new(ChunkedStream::new([]));
     let mut network_client = UnusedNetworkClient;
 
@@ -260,4 +265,76 @@ fn multitransport_handler_error_reports_abort_and_preserves_the_error() {
     let response: MultitransportResponsePdu = decode(&request.user_data).unwrap();
     assert_eq!(response.request_id, 42);
     assert_eq!(response.hr_response, MultitransportResponsePdu::E_ABORT);
+}
+
+// oracle: MS-RDPBCGR 2.2.15.2 and 3.2.5.15.1. An outstanding UDP
+// request must not prevent an RTT response on TCP. Once setup resolves,
+// send exactly one result, on the same message channel and request ID.
+#[test]
+fn tcp_probe_is_answered_while_sideband_setup_is_pending() {
+    use core::future::poll_fn;
+    use std::borrow::Cow;
+
+    use ironrdp::connector::MultitransportResult;
+    use ironrdp_core::encode_vec;
+    use ironrdp_pdu::mcs::SendDataIndication;
+    use ironrdp_pdu::rdp::autodetect::{AutoDetectReqPdu, AutoDetectRequest, AutoDetectResponse, AutoDetectRspPdu};
+
+    let probe = AutoDetectReqPdu::new(AutoDetectRequest::rtt_connect_time(0x1234));
+    let frame = encode_vec(&X224(McsMessage::SendDataIndication(SendDataIndication {
+        initiator_id: USER_CHANNEL_ID,
+        channel_id: MESSAGE_CHANNEL_ID,
+        user_data: Cow::Owned(encode_vec(&probe).unwrap()),
+    })))
+    .unwrap();
+    for expected in [
+        MultitransportResult::Success,
+        MultitransportResult::Failure(MultitransportResponsePdu::E_ABORT),
+    ] {
+        let (upgraded, connector) = pending_multitransport();
+        let mut framed = Framed::<ChunkedStream>::new(ChunkedStream::new([frame.clone()]));
+        let outcome = block_on(ironrdp_async::connect_finalize_with_multitransport(
+            upgraded,
+            connector,
+            &mut framed,
+            &mut UnusedNetworkClient,
+            ironrdp::connector::ServerName::new("server"),
+            Vec::new(),
+            None,
+            |_: MultitransportRequestPdu, _: bool| {
+                let mut ready = false;
+                let expected = expected.clone();
+                poll_fn(move |cx| {
+                    if core::mem::replace(&mut ready, true) {
+                        Poll::Ready(Ok(expected.clone()))
+                    } else {
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    }
+                })
+            },
+        ));
+        assert!(outcome.is_err(), "the mock closes immediately after its probe");
+        let (stream, _) = framed.get_inner();
+        let first_len = usize::from(u16::from_be_bytes([stream.writes[2], stream.writes[3]]));
+        let (first, second) = stream.writes.split_at(first_len);
+        let X224(McsMessage::SendDataRequest(probe)) = decode(first).unwrap() else {
+            panic!("expected a probe response");
+        };
+        assert_eq!(probe.channel_id, MESSAGE_CHANNEL_ID);
+        let response = decode::<AutoDetectRspPdu>(&probe.user_data).unwrap();
+        assert_eq!(
+            response.response,
+            AutoDetectResponse::RttResponse {
+                sequence_number: 0x1234
+            }
+        );
+        let X224(McsMessage::SendDataRequest(reply)) = decode(second).unwrap() else {
+            panic!("expected a multitransport response");
+        };
+        assert_eq!(reply.channel_id, MESSAGE_CHANNEL_ID);
+        assert_eq!(second.len(), usize::from(u16::from_be_bytes([second[2], second[3]])));
+        let response: MultitransportResponsePdu = decode(&reply.user_data).unwrap();
+        assert_eq!(Some(response), expected.response_pdu(42, true));
+    }
 }

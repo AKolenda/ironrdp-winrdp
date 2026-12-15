@@ -12,7 +12,6 @@
 //! `MultitransportBootstrap` owns the sideband connection attempt between those connector steps.
 
 use core::net::SocketAddr;
-#[cfg(feature = "ice")]
 use core::time::Duration;
 use ironrdp_pdu::rdp::multitransport::{MultitransportRequestPdu, MultitransportResponsePdu, RequestedProtocol};
 use ironrdp_rdpemt::{RdpemtError, RdpemtErrorExt as _, TunnelConfig};
@@ -62,6 +61,7 @@ pub struct MultitransportBootstrap {
     request: MultitransportRequestPdu,
     transport: Option<UdpTransport>,
     response: Option<MultitransportResponsePdu>,
+    handshake_timeout: Option<Duration>,
 }
 
 impl MultitransportBootstrap {
@@ -71,7 +71,16 @@ impl MultitransportBootstrap {
             request,
             transport: None,
             response: None,
+            handshake_timeout: None,
         }
+    }
+
+    /// Limit the initial direct UDP handshake. The TLS certificate decision
+    /// and tunnel creation keep their own deadlines.
+    #[must_use]
+    pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = Some(timeout);
+        self
     }
 
     /// Parse from raw PDU bytes.
@@ -112,6 +121,9 @@ impl MultitransportBootstrap {
         let mut config = UdpTransportConfig::new(server_addr, server_name, tunnel_config);
         config.connection_config = connection_config;
         config.tls = tls_config;
+        if let Some(timeout) = self.handshake_timeout {
+            config.handshake_timeout = timeout;
+        }
 
         self.log_connect_start(server_addr);
         let result = connect_udp(config).await;
@@ -245,9 +257,6 @@ impl MultitransportBootstrap {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(not(feature = "ice"))]
-    use core::time::Duration;
-
     use ironrdp_pdu::rdp::headers::{BasicSecurityHeader, BasicSecurityHeaderFlags};
 
     use super::*;
@@ -302,6 +311,37 @@ mod tests {
     fn from_pdu_rejects_garbage() {
         let result = MultitransportBootstrap::from_pdu(&[0xFF, 0xFF]);
         assert!(result.is_err());
+    }
+
+    // oracle: a silent peer should cause one E_ABORT on the configured
+    // handshake deadline, without consuming the much longer TLS deadline.
+    #[tokio::test(start_paused = true)]
+    async fn silent_udp_peer_uses_the_initial_handshake_deadline() {
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = peer.local_addr().unwrap();
+        let timeout = Duration::from_secs(4);
+        let mut bootstrap = MultitransportBootstrap::new(request(8, [0x11; 16], RequestedProtocol::UdpFecR))
+            .with_handshake_timeout(timeout);
+        let start = tokio::time::Instant::now();
+        let result = bootstrap
+            .connect(
+                address,
+                "localhost".into(),
+                ConnectionConfig::default(),
+                UdpTlsConfig::new(address.to_string()),
+            )
+            .await;
+        assert!(matches!(
+            result.unwrap_err().kind(),
+            crate::error::UdpTransportErrorKind::HandshakeTimeout
+        ));
+        assert_eq!(start.elapsed(), timeout);
+        let response = bootstrap.response_pdu().unwrap();
+        assert_eq!(
+            ironrdp_core::decode::<MultitransportResponsePdu>(&response).unwrap(),
+            MultitransportResponsePdu::abort(8)
+        );
+        assert!(!bootstrap.is_connected());
     }
 
     /// `UdpFecL` (lossy RDPEUDP + DTLS) is not implemented by this driver.

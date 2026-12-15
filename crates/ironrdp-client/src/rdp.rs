@@ -3716,7 +3716,10 @@ async fn bootstrap_udp_transport(
     request: ironrdp_pdu::rdp::multitransport::MultitransportRequestPdu,
     config: UdpBootstrapConfig,
 ) -> ConnectorResult<ironrdp_rdpeudp_tokio::UdpTransport> {
-    let mut bootstrap = ironrdp_rdpeudp_tokio::MultitransportBootstrap::new(request);
+    // A silent UDP path should not hold TCP sign-in for ten seconds.
+    // Leave time for the initial SYN and two backed-off retransmissions.
+    let mut bootstrap =
+        ironrdp_rdpeudp_tokio::MultitransportBootstrap::new(request).with_handshake_timeout(Duration::from_secs(4));
     let mut connection = ironrdp_rdpeudp::ConnectionConfig {
         offer_version: config.offer_version,
         ..ironrdp_rdpeudp::ConnectionConfig::default()

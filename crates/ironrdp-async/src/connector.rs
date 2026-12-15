@@ -132,29 +132,16 @@ where
             let soft_sync = connector
                 .multitransport_soft_sync_negotiated()
                 .ok_or_else(|| general_err!("multitransport is pending without Soft-Sync state"))?;
-            let result = match multitransport_handler(request, soft_sync).await {
-                Ok(result) => result,
-                Err(error) => {
-                    if let Err(response_error) = complete_multitransport(
-                        &mut connector,
-                        framed,
-                        ironrdp_connector::MultitransportResult::Failure(
-                            ironrdp_pdu::rdp::multitransport::MultitransportResponsePdu::E_ABORT,
-                        ),
-                    )
-                    .await
-                    {
-                        warn!(%response_error, "Failed to send multitransport abort response");
-                    }
-
-                    return Err(error);
-                }
-            };
-            complete_multitransport(&mut connector, framed, result).await?;
-            continue;
+            advance_during_multitransport(
+                &mut connector,
+                framed,
+                &mut buf,
+                multitransport_handler(request, soft_sync),
+            )
+            .await?;
+        } else {
+            single_sequence_step(framed, &mut connector, &mut buf).await?;
         }
-
-        single_sequence_step(framed, &mut connector, &mut buf).await?;
 
         if let Some(outcome) = connector.state.take_outcome() {
             break outcome;
@@ -169,6 +156,71 @@ where
     }
 
     Ok(outcome)
+}
+
+/// Poll setup alongside cancel-safe TCP reads. Finish each TCP write before
+/// polling either operation again, so a late UDP result cannot split a PDU.
+/// Process only one pending request at a time, as the handler may borrow state.
+async fn advance_during_multitransport<S>(
+    connector: &mut ClientConnector,
+    framed: &mut Framed<S>,
+    buf: &mut WriteBuf,
+    setup: impl Future<Output = ConnectorResult<ironrdp_connector::MultitransportResult>>,
+) -> ConnectorResult<()>
+where
+    S: FramedRead + FramedWrite,
+{
+    use core::future::poll_fn;
+    use core::ops::ControlFlow;
+    use core::pin::pin;
+    use core::task::Poll;
+
+    use crate::framed::{single_sequence_step_read, single_sequence_step_write};
+
+    let reply = connector.defer_multitransport()?;
+    let mut setup = pin!(setup);
+    let mut steps = 0usize;
+    let result = loop {
+        if connector.state.is_terminal() || connector.should_perform_multitransport() {
+            break setup.await;
+        }
+        let step = {
+            let mut read = pin!(single_sequence_step_read(framed, connector, buf));
+            poll_fn(|cx| {
+                if let Poll::Ready(result) = setup.as_mut().poll(cx) {
+                    return Poll::Ready(ControlFlow::Break(result));
+                }
+                read.as_mut().poll(cx).map(ControlFlow::Continue)
+            })
+            .await
+        };
+        match step {
+            ControlFlow::Break(result) => break result,
+            ControlFlow::Continue(written) => {
+                single_sequence_step_write(framed, buf, written?).await?;
+                steps = steps.saturating_add(1);
+            }
+        }
+    };
+
+    debug!(steps, "Completed parallel transport setup");
+    let response = result.as_ref().cloned().unwrap_or_else(|_| {
+        ironrdp_connector::MultitransportResult::Failure(
+            ironrdp_pdu::rdp::multitransport::MultitransportResponsePdu::E_ABORT,
+        )
+    });
+    buf.clear();
+    let sent = match reply.encode(response, buf) {
+        Ok(written) => single_sequence_step_write(framed, buf, written).await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = result {
+        if let Err(response_error) = sent {
+            warn!(%response_error, "Failed to send multitransport abort response");
+        }
+        return Err(error);
+    }
+    sent
 }
 
 /// Sends the response for the connector's pending multitransport request.
