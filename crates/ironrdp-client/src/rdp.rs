@@ -3701,18 +3701,25 @@ pub(crate) type UpgradedFramed = ironrdp_tokio::TokioFramed<Box<dyn AsyncReadWri
 const INPUT_BATCH_EVENT_LIMIT: usize = 10;
 
 /// Decoding another ready graphics PDU can take longer than a display
-/// refresh. Give input that arrived during the last decode a chance to go
-/// out first. Always re-enable reads on the following turn so a stream of
-/// pointer movement cannot block transport progress.
+/// refresh. Give queued input a few chances to catch up after a slow decode.
+/// Periodically re-enable both readers even under continuous input.
 #[derive(Default)]
 struct InputPriority {
-    deferred_read: bool,
+    deferred_turns: u8,
 }
 
 impl InputPriority {
+    // INVARIANT: one turn must admit both transports after at most eight
+    // deferred turns. Never wait for more input or an outstanding permit.
+    const LIMIT: u8 = 8;
+
     fn defer_read(&mut self, input: &mpsc::Receiver<RdpInputEvent>) -> bool {
-        self.deferred_read = !self.deferred_read && !input.is_empty();
-        self.deferred_read
+        if self.deferred_turns == Self::LIMIT || input.is_empty() {
+            self.deferred_turns = 0;
+            return false;
+        }
+        self.deferred_turns += 1;
+        true
     }
 }
 
@@ -5771,7 +5778,9 @@ async fn active_session(
                     "reliable UDP tunnel closed"
                 )));
             }
-            // Close signals, timers, audio and channel responses stay eligible.
+            // UNTESTED: leave shutdown, timers, audio and channel responses eligible during a burst.
+            // Blocking them can stall close and channel work. Check each can win against pending
+            // input on a deferred turn if the select branches change.
             let defer_read = !graceful_shutdown_sent && input_priority.defer_read(input_event_receiver);
             tokio::select! {
                 _ = close_receiver.changed() => {
@@ -7806,26 +7815,49 @@ mod tests {
         })
     }
 
+    // oracle: mutant blocking both readers when a producer has only reserved a slot.
     #[test]
-    fn queued_input_only_defers_one_network_read_at_a_time() {
-        // oracle: the local fairness rule. An empty queue or a sender
-        // reserving a slot without sending must never disable both readers.
-        let (sender, mut receiver) = RdpInputSender::channel(3);
+    fn input_reservations_alone_cannot_block_transport_reads() {
+        let (sender, receiver) = RdpInputSender::channel(1);
         let mut priority = InputPriority::default();
         assert!(!priority.defer_read(&receiver));
-        let permit = sender.try_reserve().unwrap();
+        let _permit = sender.try_reserve().unwrap();
         assert!(!priority.defer_read(&receiver));
-        permit.send(RdpInputEvent::FastPath([mouse_move(1, 1)].into_iter().collect()));
-        sender
-            .try_send(RdpInputEvent::FastPath([mouse_move(2, 2)].into_iter().collect()))
-            .unwrap();
-        assert!(priority.defer_read(&receiver));
-        receiver.try_recv().unwrap();
-        assert!(!priority.defer_read(&receiver));
-        assert!(priority.defer_read(&receiver));
-        receiver.try_recv().unwrap();
-        assert!(!priority.defer_read(&receiver));
-        assert!(!priority.defer_read(&receiver));
+    }
+
+    // oracle: mutant deferring reads indefinitely under continuous pointer input,
+    // or letting a slow frame run between every two queued events.
+    #[test]
+    fn continuous_input_makes_progress_without_starving_transport_reads() {
+        let (sender, mut receiver) = RdpInputSender::channel(1);
+        let mut priority = InputPriority::default();
+        for _ in 0..2 {
+            for _ in 0..8 {
+                sender
+                    .try_send(RdpInputEvent::FastPath([mouse_move(1, 1)].into_iter().collect()))
+                    .unwrap();
+                assert!(priority.defer_read(&receiver));
+                receiver.try_recv().unwrap();
+            }
+            sender.try_send(RdpInputEvent::Close).unwrap();
+            assert!(!priority.defer_read(&receiver));
+            receiver.try_recv().unwrap();
+        }
+    }
+
+    // oracle: mutant charging a later burst for earlier events across idle periods.
+    #[test]
+    fn an_empty_queue_returns_the_next_burst_its_full_allowance() {
+        let (sender, mut receiver) = RdpInputSender::channel(1);
+        let mut priority = InputPriority::default();
+        for _ in 0..12 {
+            sender
+                .try_send(RdpInputEvent::FastPath([mouse_move(1, 1)].into_iter().collect()))
+                .unwrap();
+            assert!(priority.defer_read(&receiver));
+            receiver.try_recv().unwrap();
+            assert!(!priority.defer_read(&receiver));
+        }
     }
 
     #[test]
