@@ -5032,7 +5032,7 @@ struct PerfCounters {
     /// Time spent converting decoded graphics for the host since the last report.
     convert: Duration,
     last_frames: u32,
-    first_frames: Option<u32>,
+    frames_total: u64,
 }
 
 impl PerfCounters {
@@ -5049,8 +5049,17 @@ impl PerfCounters {
             busy_total: Duration::ZERO,
             convert: Duration::ZERO,
             last_frames: 0,
-            first_frames: None,
+            frames_total: 0,
         }
+    }
+
+    fn count_frames(&mut self, decoded: u32) -> u32 {
+        // A new graphics channel restarts the server-relative counter. Preserve
+        // the session total without reporting a four-billion-frame interval.
+        let delta = decoded.checked_sub(self.last_frames).unwrap_or(decoded);
+        self.last_frames = decoded;
+        self.frames_total = self.frames_total.saturating_add(u64::from(delta));
+        delta
     }
 
     #[expect(
@@ -5067,9 +5076,7 @@ impl PerfCounters {
             .get_dvc::<GraphicsPipelineClient>()
             .map(|gfx| gfx.processor().total_frames_decoded())
             .unwrap_or(0);
-        let first = *self.first_frames.get_or_insert(frames_decoded);
-        let frames = frames_decoded.wrapping_sub(self.last_frames);
-        self.last_frames = frames_decoded;
+        let frames = self.count_frames(frames_decoded);
         let secs = elapsed.as_secs_f64();
         let bytes = self.tcp_bytes + self.udp_bytes;
         let transport = if active_stage.reliable_udp_dvc_tunnel_in_use() {
@@ -5087,11 +5094,8 @@ impl PerfCounters {
             present_pct = format_args!("{:.1}", present.as_secs_f64() * 100.0 / secs),
             tcp_bytes = self.tcp_bytes,
             udp_bytes = self.udp_bytes,
-            frames_total = frames_decoded.wrapping_sub(first),
-            avg_fps = format_args!(
-                "{:.1}",
-                f64::from(frames_decoded.wrapping_sub(first)) / uptime.max(1e-3)
-            ),
+            frames_total = self.frames_total,
+            avg_fps = format_args!("{:.1}", self.frames_total as f64 / uptime.max(1e-3)),
             mb_total = format_args!("{:.2}", (self.tcp_bytes_total + self.udp_bytes_total) as f64 / 1e6),
             busy_total_ms = self.busy_total.as_millis(),
             uptime_s = format_args!("{uptime:.0}"),
@@ -7847,6 +7851,18 @@ mod tests {
             .with_rdpdr(true)
             .build()
             .expect("test configuration should build")
+    }
+
+    // oracle: 30 frames before the reset and four afterwards, even if
+    // there was no sample at zero between activations.
+    #[test]
+    fn performance_totals_survive_graphics_channel_reset() {
+        let mut perf = PerfCounters::new();
+        assert_eq!(perf.count_frames(20), 20);
+        assert_eq!(perf.count_frames(30), 10);
+        assert_eq!(perf.count_frames(3), 3);
+        assert_eq!(perf.count_frames(4), 1);
+        assert_eq!(perf.frames_total, 34);
     }
 
     // oracle: the effective property set and the connector must always describe the same desktop.

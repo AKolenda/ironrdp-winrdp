@@ -14,7 +14,6 @@ use core::time::Duration;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use ironrdp_pdu::geometry::{InclusiveRectangle, Rectangle as _};
-
 use smallvec::SmallVec;
 
 type Damage = SmallVec<[InclusiveRectangle; 8]>;
@@ -40,6 +39,13 @@ fn record_damage(damage: &mut Damage, rect: InclusiveRectangle) {
         damage.push(bounds);
     } else {
         damage.push(rect);
+    }
+}
+
+fn convert_pixels(source: &[u8], target: &mut [u32]) {
+    for (dst, pixel) in target.iter_mut().zip(source.chunks_exact(4)) {
+        // Read the whole RGBA word. Its low byte is the unwanted alpha.
+        *dst = u32::from_be_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]) >> 8;
     }
 }
 
@@ -154,15 +160,22 @@ impl Framebuffer {
         for region in changed {
             let stride = usize::from(width);
             let (left, right) = (usize::from(region.left), usize::from(region.right) + 1);
-            for y in usize::from(region.top)..=usize::from(region.bottom) {
-                let row = y * stride;
-                let source = &rgba[(row + left) * 4..(row + right) * 4];
-                let target = &mut self.pixels[row + left..row + right];
-                for (output_pixel, pixel) in target.iter_mut().zip(source.chunks_exact(4)) {
-                    *output_pixel = u32::from_be_bytes([0, pixel[0], pixel[1], pixel[2]]);
+            let top = usize::from(region.top);
+            let end = usize::from(region.bottom) + 1;
+            if left == 0 && right == stride {
+                convert_pixels(
+                    &rgba[top * stride * 4..end * stride * 4],
+                    &mut self.pixels[top * stride..end * stride],
+                );
+            } else {
+                for y in top..end {
+                    let row = y * stride;
+                    convert_pixels(
+                        &rgba[(row + left) * 4..(row + right) * 4],
+                        &mut self.pixels[row + left..row + right],
+                    );
                 }
             }
-
             record_damage(&mut self.dirty, region);
         }
         needs_notification

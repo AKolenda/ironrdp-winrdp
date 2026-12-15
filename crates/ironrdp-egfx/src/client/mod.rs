@@ -507,6 +507,9 @@ pub struct GraphicsPipelineClient {
 
     decompressor: zgfx::Decompressor,
     decompressed_buffer: Vec<u8>,
+    /// Wire-format command bytes after the command currently being applied,
+    /// excluding ZGFX framing. Zero outside dispatch, including on errors.
+    remaining_command_bytes: usize,
 
     state: ClientState,
     /// Sent after the counted capability sets; see [`Self::with_extended_capabilities`].
@@ -562,6 +565,7 @@ impl GraphicsPipelineClient {
             dropped_updates: 0,
             decompressor: zgfx::Decompressor::new(),
             decompressed_buffer: Vec::new(),
+            remaining_command_bytes: 0,
             state: ClientState::WaitingForConfirm,
             extended_caps: Vec::new(),
             advertised_extended: Vec::new(),
@@ -985,26 +989,38 @@ impl GraphicsPipelineClient {
             .decompress(payload, &mut self.decompressed_buffer)
             .map_err(|e| decode_err!(e))?;
 
-        // Decode all PDUs before dispatch while the cursor borrows the buffer.
+        // Validate the whole batch before applying its first command. For the
+        // common single-PDU message, avoid allocating a temporary list.
+        let mut cursor = ReadCursor::new(&self.decompressed_buffer);
         let mut pdus = Vec::new();
-        {
-            let mut cursor = ReadCursor::new(self.decompressed_buffer.as_slice());
-            while !cursor.is_empty() {
-                let pdu: GfxPdu = decode_cursor(&mut cursor).map_err(|e| decode_err!(e))?;
-                pdus.push(pdu);
+        while !cursor.is_empty() {
+            let pdu: GfxPdu = decode_cursor(&mut cursor).map_err(|e| decode_err!(e))?;
+            if pdus.is_empty() && cursor.is_empty() {
+                let mut responses = self.handle_pdu(pdu)?;
+                if !self.held.is_empty() {
+                    responses.extend(self.release_held(None)?);
+                }
+                return Ok(responses);
             }
+            pdus.push((pdu, cursor.len()));
         }
+        let result = self.dispatch_batch(pdus);
+        self.remaining_command_bytes = 0;
+        result
+    }
 
-        let mut responses: Vec<DvcMessage> = Vec::new();
-        for pdu in pdus {
-            let pdu_responses = self.handle_pdu(pdu)?;
-            responses.extend(pdu_responses);
+    fn dispatch_batch(&mut self, pdus: Vec<(GfxPdu, usize)>) -> PduResult<Vec<DvcMessage>> {
+        let mut responses = Vec::new();
+        for (pdu, remaining) in pdus {
+            self.remaining_command_bytes = remaining;
+            responses.extend(self.handle_pdu(pdu)?);
             if self.held.can_release_all() {
                 responses.extend(self.release_held(None)?);
             }
         }
-        responses.extend(self.release_held(None)?);
-
+        if !self.held.is_empty() {
+            responses.extend(self.release_held(None)?);
+        }
         Ok(responses)
     }
 
@@ -2563,10 +2579,13 @@ impl GraphicsPipelineClient {
         self.handler.on_frame_complete(frame_id);
 
         // Per [3.3.5.12]: client MUST send FrameAcknowledge after EndFrame.
-        // QueueDepth counts queued bytes, not decoded/queued frames. This client
-        // does not measure queued bytes, so report Unavailable (not Suspend).
+        // MS-RDPEGFX 2.2.2.13 counts unprocessed graphics bytes. Exclude
+        // rendered pixels, decoded video frames and unrelated transport data.
+        // Zero means unavailable and u32::MAX requests suspension of ACKs.
+        let queued = self.remaining_command_bytes.saturating_add(self.held.command_bytes());
+        let queue_depth = QueueDepth::from_u32(u32::try_from(queued).unwrap_or(u32::MAX).min(u32::MAX - 1));
         let ack = GfxPdu::FrameAcknowledge(FrameAcknowledgePdu {
-            queue_depth: QueueDepth::Unavailable,
+            queue_depth,
             frame_id,
             total_frames_decoded: self.total_frames_decoded,
         });
@@ -4500,6 +4519,46 @@ mod tests {
              a destRect-relative reading would take (28, 32) instead (issue #2042)"
         );
     }
+    // oracle: after frame 7, the only pending bytes are the encoded commands
+    // for frame 8. After frame 8 the zero sentinel must not disable future ACKs.
+    #[test]
+    fn acknowledgments_count_only_the_unprocessed_tail_of_a_graphics_batch() {
+        let mut client = GraphicsPipelineClient::new(Box::new(TestHandler), None);
+        let frame = |frame_id| {
+            let start = GfxPdu::StartFrame(crate::pdu::StartFramePdu {
+                timestamp: crate::pdu::Timestamp {
+                    milliseconds: 0,
+                    seconds: 0,
+                    minutes: 0,
+                    hours: 0,
+                },
+                frame_id,
+            });
+            let end = GfxPdu::EndFrame(crate::pdu::EndFramePdu { frame_id });
+            [
+                ironrdp_core::encode_vec(&start).unwrap(),
+                ironrdp_core::encode_vec(&end).unwrap(),
+            ]
+            .concat()
+        };
+        let mut batch = frame(7);
+        let second = frame(8);
+        batch.extend_from_slice(&second);
+        let responses = client.process_messages(&zgfx::wrap_uncompressed(&batch)).unwrap();
+        assert_eq!(responses.len(), 2);
+        let expected = [
+            QueueDepth::AvailableBytes(u32::try_from(second.len()).unwrap()),
+            QueueDepth::Unavailable,
+        ];
+        for (response, depth) in responses.iter().zip(expected) {
+            let bytes = ironrdp_core::encode_vec(response.as_ref()).unwrap();
+            let GfxPdu::FrameAcknowledge(ack) = ironrdp_core::decode::<GfxPdu>(&bytes).unwrap() else {
+                panic!("expected frame ack")
+            };
+            assert_eq!(ack.queue_depth, depth);
+        }
+    }
+
     #[test]
     fn frame_ack_queue_depth_is_not_a_frame_count() {
         let mut handler = GraphicsPipelineClient::new(Box::new(TestHandler), None);

@@ -189,6 +189,12 @@ impl HeldQueue {
         self.commands.is_empty()
     }
 
+    /// Encoded commands and region metadata still awaiting application. Exclude
+    /// decoded picture storage, which is not a backlog of graphics messages.
+    pub(super) fn command_bytes(&self) -> usize {
+        self.command_bytes
+    }
+
     pub(super) fn has_pending(&self) -> bool {
         0 < self.pictures.pending
     }
