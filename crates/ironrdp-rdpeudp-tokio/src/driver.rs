@@ -95,6 +95,8 @@ pub(crate) struct Driver<S: DatagramIo> {
     /// here to retry once the send queue has room again instead of being
     /// dropped or treated as a fatal error.
     pending_write: Option<Vec<u8>>,
+    /// Consecutive reachability errors since the last accepted peer datagram.
+    path_errors: u8,
     stream_released: bool,
 }
 
@@ -114,6 +116,7 @@ impl<S: DatagramIo> Driver<S> {
             recv_buf: vec![0u8; RECV_BUF_SIZE],
             clock: Clock::new(),
             pending_write: None,
+            path_errors: 0,
             stream_released: false,
         }
     }
@@ -197,13 +200,17 @@ impl<S: DatagramIo> Driver<S> {
 
                 // Branch 1: Incoming UDP datagram (highest priority)
                 result = self.socket.recv(&mut self.recv_buf), if has_room => {
-                    let n = result.map_err(|error| DriverError::socket("receive datagram", error))?;
+                    let n = match result {
+                        Ok(n) => n,
+                        Err(error) if self.retry_path_error(&error) => continue,
+                        Err(error) => return Err(DriverError::socket("receive datagram", error)),
+                    };
                     trace!(len = n, "Received datagram");
                     let now = self.clock.now();
 
                     // handle_datagram takes &mut [u8] for in-place prefix byte swap
                     match self.conn.handle_datagram(&mut self.recv_buf[..n], now) {
-                        Ok(()) => {}
+                        Ok(()) => self.path_errors = 0,
                         // One datagram the state machine cannot make sense of
                         // is not grounds for tearing down the connection. UDP
                         // delivers whatever arrives at the socket, including
@@ -303,6 +310,28 @@ impl<S: DatagramIo> Driver<S> {
             .map_or(true, |shared| shared.read_buf.len() < READ_BUF_HIGH_WATER)
     }
 
+    // A connected UDP socket can report an earlier ICMP error on the
+    // next send or receive. Do not retry the handshake here or let a
+    // persistent failure spin the driver. Only inbound progress restores
+    // the allowance, as a successful send says nothing about the peer.
+    fn retry_path_error(&mut self, error: &io::Error) -> bool {
+        if self.path_errors >= 2
+            || !self.conn.is_established()
+            || !matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::NetworkUnreachable
+                    | io::ErrorKind::HostUnreachable
+            )
+        {
+            return false;
+        }
+        self.path_errors += 1;
+        debug!(%error, count = self.path_errors, "Transient UDP path error");
+        true
+    }
+
     /// Send all pending transmits to the UDP socket.
     async fn drain_transmits(&mut self) -> Result<(), DriverError> {
         let now = self.clock.now();
@@ -316,10 +345,11 @@ impl<S: DatagramIo> Driver<S> {
                 pad_handshake_datagram(transmit.contents)
             };
 
-            self.socket
-                .send(&bytes)
-                .await
-                .map_err(|error| DriverError::socket("send datagram", error))?;
+            while let Err(error) = self.socket.send(&bytes).await {
+                if !self.retry_path_error(&error) {
+                    return Err(DriverError::socket("send datagram", error));
+                }
+            }
             trace!(len = bytes.len(), "Sent datagram");
         }
         Ok(())
@@ -614,6 +644,67 @@ mod tests {
     use ironrdp_rdpeudp::RdpeudpErrorExt as _;
 
     use super::*;
+
+    // oracle: a connected UDP socket can report an ICMP failure for an
+    // earlier datagram on either read or write. One lost datagram in an
+    // established tunnel must not tear down the TLS byte stream.
+    #[derive(Default)]
+    struct InterruptedLink {
+        writes: core::sync::atomic::AtomicUsize,
+        reads: core::sync::atomic::AtomicUsize,
+    }
+
+    impl DatagramIo for InterruptedLink {
+        fn local_addr(&self) -> Option<SocketAddr> {
+            None
+        }
+
+        fn peer_addr(&self) -> Option<SocketAddr> {
+            None
+        }
+
+        async fn send(&self, buf: &[u8]) -> io::Result<usize> {
+            if self.writes.fetch_add(1, core::sync::atomic::Ordering::Relaxed) == 0 {
+                return Err(io::ErrorKind::ConnectionRefused.into());
+            }
+            Ok(buf.len())
+        }
+
+        async fn recv(&self, _: &mut [u8]) -> io::Result<usize> {
+            self.reads.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            Err(io::ErrorKind::ConnectionReset.into())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transient_socket_error_is_recoverable_only_after_the_handshake() {
+        use core::sync::atomic::Ordering;
+
+        let make_driver = |conn| {
+            Driver::new(
+                InterruptedLink::default(),
+                conn,
+                Arc::new(Mutex::new(SharedIo::new())),
+                Arc::new(Notify::new()),
+            )
+        };
+        let mut starting =
+            make_driver(RdpeudpConnection::connect(test_connection_config(), Clock::new().now()).unwrap());
+        starting.drain_transmits().await.expect_err("fail fast on the SYN");
+        assert_eq!(starting.socket.writes.load(Ordering::Relaxed), 1);
+
+        let mut established = make_driver(established_client_connection());
+        established.queue_write(vec![7; 128]).unwrap();
+        established
+            .drain_transmits()
+            .await
+            .expect("a single failed send is retried");
+        assert!(established.socket.writes.load(Ordering::Relaxed) >= 2);
+        // A second error on read is recoverable. A path that never makes
+        // progress must still fail, even if writes appear to succeed.
+        established.run_to_completion().await.expect_err("persistent outage");
+        assert_eq!(established.socket.reads.load(Ordering::Relaxed), 2);
+    }
 
     #[tokio::test]
     async fn driver_sends_initial_syn() {
@@ -971,9 +1062,8 @@ mod tests {
     /// past its initial allowance, `send_buffer` fills, `pending_write`
     /// engages and never clears, and branch 2 stops draining `write_buf` for
     /// the rest of the test. It is deliberately not dropped: a closed peer
-    /// socket can turn a subsequent send into a real `ECONNREFUSED`, which
-    /// would kill the driver with a fatal error instead of sustaining the
-    /// congestion this test needs.
+    /// socket can cause repeated `ECONNREFUSED` errors and close the
+    /// driver instead of sustaining the congestion this test needs.
     #[tokio::test(flavor = "multi_thread")]
     async fn sustained_writes_against_an_unresponsive_peer_bound_write_buf() {
         let conn = established_client_connection();
