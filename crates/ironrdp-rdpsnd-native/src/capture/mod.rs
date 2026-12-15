@@ -459,6 +459,10 @@ fn run_capture(
             .ok_or_else(|| format!("audio input device {selector} not found"))
             .and_then(|device| {
                 let stream = build_input_stream(&device, config, sink_state, &device_lost, stop_requested)?;
+                // UNTESTED: opening a real device can outlast cancellation or the
+                // startup deadline. A late open must never activate the microphone.
+                // Hold the device open in a test backend, cancel or time out,
+                // then let it return and verify that play() is never called.
                 if stop_requested.is_requested() || ended.load(Ordering::Acquire) {
                     return Err("audio input was closed during startup".to_owned());
                 }
@@ -680,6 +684,54 @@ mod tests {
             pcm: Vec::with_capacity(2),
         }));
         (state, rx)
+    }
+
+    // oracle: mutant stopping or replacing the device worker on a change of rate and channels.
+    #[test]
+    fn format_change_keeps_the_running_capture_worker() {
+        let (state, _rx) = mono_packet_sink();
+        let mut backend = RdpeaiCaptureBackend::new();
+        backend.sink_state = Arc::new(state);
+        let ended = Arc::clone(&backend.stream_ended);
+        let worker = thread::spawn(move || {
+            while !ended.load(Ordering::Acquire) {
+                thread::park();
+            }
+        });
+        let id = worker.thread().id();
+        backend.stream_handle = Some(worker);
+
+        assert!(
+            backend
+                .set_format_ordered(&pcm_format(2, 48_000, 16), 4, &mut || Ok(()))
+                .unwrap()
+        );
+        let running = backend.stream_handle.as_ref().unwrap();
+        assert_eq!(running.thread().id(), id);
+        assert!(!running.is_finished());
+        assert!(!backend.stream_ended.load(Ordering::Acquire));
+        backend.close();
+        assert!(backend.stream_handle.is_none());
+    }
+
+    // oracle: mutant collecting the whole callback or retaining its allocation in one packet.
+    #[test]
+    fn large_device_callback_emits_each_packet_before_reading_the_next() {
+        let (state, rx) = mono_packet_sink();
+        // Observe each four-byte packet before providing another sample. This also
+        // checks the final complete packet before the single trailing sample.
+        let samples = (0i16..=16_384).inspect(|&i| {
+            if i != 0 && i % 2 == 0 {
+                let packet = rx.try_recv().unwrap();
+                assert_eq!(packet.len(), 4);
+                assert_eq!(packet.capacity(), 4);
+            }
+        });
+        push_samples(&state, samples, &CaptureStopSignal::new());
+        let guard = state.lock().unwrap();
+        let pending = &guard.as_ref().unwrap().pcm;
+        assert_eq!(pending, &[16_384]);
+        assert_eq!(pending.capacity(), 2);
     }
 
     // oracle: mutant selecting the wrong raw reader, treating unsigned silence as zero
