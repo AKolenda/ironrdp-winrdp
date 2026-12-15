@@ -7,7 +7,7 @@
 //! [MS-RDPEA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/bea2d5cf-e3b9-4419-92e5-0e074ff9bc5b
 //! [MS-RDPEAI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeai/2eb8be0c-4f17-418b-9911-edb8d2ffcde5
 
-pub(crate) mod capture;
+pub(crate) mod control;
 
 use core::time::Duration;
 use std::borrow::Cow;
@@ -171,6 +171,8 @@ impl core::fmt::Debug for AudioInputQueue {
 
 impl AudioInputQueue {
     const CAPACITY: usize = 8;
+    // Simultaneous opens can each enqueue several small control replies before the next transport turn.
+    const CONTROL_LIMIT: usize = 32;
     const MAX_AGE: Duration = Duration::from_millis(250);
 
     fn push(&self, channel: &Weak<()>, kind: UplinkKind, batch: DvcMessageBatch) -> PduResult<()> {
@@ -178,18 +180,23 @@ impl AudioInputQueue {
             return Ok(());
         }
         let mut packets = self.packets.lock().unwrap_or_else(PoisonError::into_inner);
-        if packets.len() == Self::CAPACITY {
+        if packets.len() >= Self::CAPACITY {
             packets.retain(|packet| packet.channel.strong_count() != 0);
         }
-        if packets.len() == Self::CAPACITY {
-            // Sacrifice the oldest complete sample packet, never a fragment
-            // or control reply. An all-control backlog cannot grow unbounded.
-            if let Some(index) = packets.iter().position(|packet| packet.kind == UplinkKind::Samples) {
+        if packets.len() >= Self::CAPACITY {
+            // A fast microphone should replace its own samples before evicting another device's only packet.
+            // Drop complete sample batches, keeping control replies in order.
+            let same_channel = packets
+                .iter()
+                .position(|packet| packet.kind == UplinkKind::Samples && packet.channel.ptr_eq(channel));
+            if let Some(index) =
+                same_channel.or_else(|| packets.iter().position(|packet| packet.kind == UplinkKind::Samples))
+            {
                 packets.remove(index);
             } else if kind == UplinkKind::Samples {
                 return Ok(());
-            } else {
-                return Err(pdu_other_err!("AUDIO_INPUT control queue full"));
+            } else if packets.len() >= Self::CONTROL_LIMIT {
+                return Err(pdu_other_err!("audio control queue full"));
             }
         }
         packets.push_back(AudioInputPacket {
@@ -256,7 +263,7 @@ impl DvcChannelListener for AudioInputListener {
     fn create(&mut self, channel_id: ironrdp_dvc::DynamicChannelId) -> Option<Box<dyn DvcClientProcessor>> {
         let backend = RdpeaiCaptureBackend::with_config(self.config.capture());
         let stop = backend.stop_signal();
-        let channel = capture::CaptureChannel::spawn(channel_id, Arc::clone(&self.queue), Box::new(backend), stop)
+        let channel = control::AudioControlChannel::spawn(channel_id, Arc::clone(&self.queue), Box::new(backend), stop)
             .inspect_err(|error| tracing::warn!(%error, "Could not start microphone worker"))
             .ok()?;
         Some(Box::new(channel))
@@ -296,6 +303,50 @@ mod tests {
             .map(|batch| batch.channel_id())
             .collect::<Vec<_>>();
         assert_eq!(received, [2, 14, 15, 16, 17, 18, 19, 20]);
+    }
+
+    // oracle: mutant evict the slower microphone's only packet when the other device bursts.
+    #[test]
+    fn one_input_cannot_displace_all_samples_from_another_input() {
+        let queue = AudioInputQueue::default();
+        let slow = Arc::new(());
+        let fast = Arc::new(());
+        queue
+            .push(&Arc::downgrade(&slow), UplinkKind::Samples, batch(2))
+            .unwrap();
+        for _ in 0..32 {
+            queue
+                .push(&Arc::downgrade(&fast), UplinkKind::Samples, batch(3))
+                .unwrap();
+        }
+        let received = core::iter::from_fn(|| queue.pop(Instant::now()))
+            .map(|batch| batch.channel_id())
+            .collect::<Vec<_>>();
+        assert_eq!(received, [2, 3, 3, 3, 3, 3, 3, 3]);
+    }
+
+    // oracle: mutant drop an endpoint's format reply at the sample limit or allow unbounded control traffic.
+    #[test]
+    fn simultaneous_endpoint_opens_can_burst_without_losing_control_replies() {
+        let queue = AudioInputQueue::default();
+        let channel = Arc::new(());
+        for id in 1..=32 {
+            queue
+                .push(&Arc::downgrade(&channel), UplinkKind::Control, batch(id))
+                .unwrap();
+        }
+        assert!(
+            queue
+                .push(&Arc::downgrade(&channel), UplinkKind::Control, batch(33))
+                .is_err()
+        );
+        queue
+            .push(&Arc::downgrade(&channel), UplinkKind::Samples, batch(34))
+            .unwrap();
+        for id in 1..=32 {
+            assert_eq!(queue.pop(Instant::now()).unwrap().channel_id(), id);
+        }
+        assert!(queue.pop(Instant::now()).is_none());
     }
 
     // oracle: a new channel may have the same numeric ID but a different format.

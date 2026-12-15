@@ -1,64 +1,93 @@
-//! Device discovery, a cold headset open, a format change and teardown can all
-//! block. Drive AUDIO_INPUT control messages on one worker per open channel.
-//! Its ordered uplink already carries both control replies and sample packets.
+//! Device discovery, a cold headset open, format changes and teardown can all block.
+//! Process control messages on one worker per open audio input or enumerator channel.
+//! Replies return through the same ordered queue as captured sample packets.
 
 use std::sync::{Arc, mpsc};
 
-use ironrdp_dvc::{DvcClientProcessor, DvcMessage, DvcProcessor};
-use ironrdp_pdu::pdu_other_err;
-use ironrdp_rdpeai::client::{BatchUplink, PduResult, RdpeaiCaptureHandler, RdpeaiClient};
+use ironrdp_dvc::{DvcClientProcessor, DvcMessage, DvcMessageBatch, DvcProcessor};
+use ironrdp_pdu::{encode_err, pdu_other_err};
+use ironrdp_rdpeai::client::{BatchUplink, PduResult, RdpeaiCaptureHandler, RdpeaiClient, UplinkKind};
 use ironrdp_rdpsnd_native::CaptureStopSignal;
+use ironrdp_svc::ChannelFlags;
 
 use super::AudioInputQueue;
 
-pub(crate) struct CaptureChannel {
+pub(crate) struct AudioControlChannel {
     name: &'static str,
     // Only the DVC owns this strong reference. Closing it invalidates every
     // pending sample and reply, even if the driver is still opening a device.
     lifetime: Option<Arc<()>>,
     requests: Option<mpsc::SyncSender<Vec<u8>>>,
-    stop: CaptureStopSignal,
+    stop: Option<CaptureStopSignal>,
 }
 
-impl CaptureChannel {
+impl AudioControlChannel {
     pub(super) fn spawn(
         channel_id: u32,
         queue: Arc<AudioInputQueue>,
         handler: Box<dyn RdpeaiCaptureHandler>,
         stop: CaptureStopSignal,
     ) -> std::io::Result<Self> {
-        Self::with_processor(ironrdp_rdpeai::CHANNEL_NAME, channel_id, queue, stop, |uplink| {
+        Self::with_processor(ironrdp_rdpeai::CHANNEL_NAME, channel_id, queue, Some(stop), |uplink| {
             RdpeaiClient::with_batch_uplink(handler, uplink).with_ordered_replies()
         })
     }
 
-    // Both microphone protocols deliver their control replies through the ordered uplink.
-    // Keep device selection, opening and teardown off the transport thread for every channel.
+    #[cfg(feature = "audio-endpoints")]
+    pub(crate) fn endpoint(
+        channel_id: u32,
+        queue: Arc<AudioInputQueue>,
+        handler: Box<dyn ironrdp_rdpaudio::input::CaptureEndpoint>,
+        stop: CaptureStopSignal,
+        redirection: &ironrdp_rdpaudio::AudioEndpointRedirection,
+    ) -> std::io::Result<Self> {
+        Self::with_processor(
+            ironrdp_rdpaudio::input::CHANNEL_NAME,
+            channel_id,
+            queue,
+            Some(stop),
+            |uplink| {
+                redirection
+                    .input_data_channel_with_batch_uplink(handler, uplink)
+                    .with_ordered_replies()
+            },
+        )
+    }
+
     pub(crate) fn with_processor<C: DvcClientProcessor + 'static>(
         name: &'static str,
         channel_id: u32,
         queue: Arc<AudioInputQueue>,
-        stop: CaptureStopSignal,
+        stop: Option<CaptureStopSignal>,
         create: impl FnOnce(BatchUplink) -> C,
     ) -> std::io::Result<Self> {
         let lifetime = Arc::new(());
         let token = Arc::downgrade(&lifetime);
-        let mut client = create(Box::new(move |kind, batch| queue.push(&token, kind, batch)));
+        let uplink = Arc::clone(&queue);
+        let active = Arc::downgrade(&lifetime);
+        let mut client = create(Box::new(move |kind, batch| uplink.push(&active, kind, batch)));
         let (requests, receiver) = mpsc::sync_channel::<Vec<u8>>(8);
-        let stopped = stop.clone();
         std::thread::Builder::new()
-            .name("rdp-microphone".to_owned())
+            .name("rdp-audio-control".to_owned())
             .spawn(move || {
-                if let Err(error) = client.start(channel_id) {
-                    tracing::warn!(%error, "Could not start audio input");
+                let forward = |messages: Vec<DvcMessage>| {
+                    if messages.is_empty() {
+                        return Ok(());
+                    }
+                    let batch = DvcMessageBatch::encode(channel_id, messages, ChannelFlags::empty())
+                        .map_err(|error| encode_err!(error))?;
+                    queue.push(&token, UplinkKind::Control, batch)
+                };
+                if let Err(error) = client.start(channel_id).and_then(forward) {
+                    tracing::warn!(%error, name, "Could not start audio channel");
                     return;
                 }
                 while let Ok(payload) = receiver.recv() {
-                    if stopped.is_requested() {
+                    if token.strong_count() == 0 {
                         break;
                     }
-                    if let Err(error) = client.process(channel_id, &payload) {
-                        tracing::warn!(%error, "Could not process audio input request");
+                    if let Err(error) = client.process(channel_id, &payload).and_then(forward) {
+                        tracing::warn!(%error, name, "Could not process audio request");
                         break;
                     }
                 }
@@ -74,20 +103,22 @@ impl CaptureChannel {
 
     fn stop(&mut self) {
         self.lifetime = None;
-        self.stop.request_stop();
+        if let Some(stop) = self.stop.take() {
+            stop.request_stop();
+        }
         self.requests = None;
     }
 }
 
-impl Drop for CaptureChannel {
+impl Drop for AudioControlChannel {
     fn drop(&mut self) {
         self.stop();
     }
 }
 
-ironrdp_core::impl_as_any!(CaptureChannel);
+ironrdp_core::impl_as_any!(AudioControlChannel);
 
-impl DvcProcessor for CaptureChannel {
+impl DvcProcessor for AudioControlChannel {
     fn channel_name(&self) -> &str {
         self.name
     }
@@ -106,9 +137,9 @@ impl DvcProcessor for CaptureChannel {
     fn process(&mut self, _channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
         self.requests
             .as_ref()
-            .ok_or_else(|| pdu_other_err!("audio input channel closed"))?
+            .ok_or_else(|| pdu_other_err!("audio channel closed"))?
             .try_send(payload.to_vec())
-            .map_err(|_| pdu_other_err!("audio input request queue unavailable"))?;
+            .map_err(|_| pdu_other_err!("audio control queue unavailable"))?;
         Ok(Vec::new())
     }
 
@@ -117,7 +148,7 @@ impl DvcProcessor for CaptureChannel {
     }
 }
 
-impl DvcClientProcessor for CaptureChannel {}
+impl DvcClientProcessor for AudioControlChannel {}
 
 #[cfg(test)]
 mod tests {
@@ -162,10 +193,39 @@ mod tests {
         }
     }
 
-    // oracle: a DVC close ends this channel's lifetime immediately. A late
-    // device open must never publish any reply or sample on a reused ID.
+    // oracle: mutant publish capture data and replies under a reused channel ID after Close.
     #[test]
     fn closing_during_device_startup_invalidates_queued_and_late_packets() {
+        close_during_open(|queue, input, stop| AudioControlChannel::spawn(5, queue, Box::new(input), stop).unwrap());
+    }
+
+    #[cfg(feature = "audio-endpoints")]
+    impl ironrdp_rdpaudio::input::CaptureEndpoint for SlowInput {
+        fn select_endpoint(&mut self, _: &ironrdp_rdpaudio::AudioEndpoint) {}
+    }
+
+    // oracle: mutant send input endpoint replies inline or retain delayed samples after channel closure.
+    #[cfg(feature = "audio-endpoints")]
+    #[test]
+    fn closing_one_endpoint_during_startup_cancels_its_input() {
+        use ironrdp_rdpaudio::{AudioEndpointConfig, AudioEndpointRedirection};
+        use ironrdp_rdpsnd_native::endpoints::NativeEndpointProvider;
+        let redirection = AudioEndpointRedirection::new(
+            AudioEndpointConfig {
+                playback: false,
+                capture: true,
+                sync_server_default_device: false,
+            },
+            Box::new(NativeEndpointProvider::new(false)),
+        );
+        close_during_open(|queue, input, stop| {
+            AudioControlChannel::endpoint(5, queue, Box::new(input), stop, &redirection).unwrap()
+        });
+    }
+
+    fn close_during_open(
+        create: impl FnOnce(Arc<AudioInputQueue>, SlowInput, CaptureStopSignal) -> AudioControlChannel,
+    ) {
         let (opening, opened) = mpsc::sync_channel(1);
         let (ready, wait) = mpsc::sync_channel(1);
         let (closed, done) = mpsc::sync_channel(1);
@@ -178,7 +238,7 @@ mod tests {
         };
         let queue = Arc::new(AudioInputQueue::default());
         let stop = RdpeaiCaptureBackend::new().stop_signal();
-        let mut channel = CaptureChannel::spawn(5, Arc::clone(&queue), Box::new(input), stop.clone()).unwrap();
+        let mut channel = create(Arc::clone(&queue), input, stop.clone());
         channel.start(5).unwrap();
         for pdu in [
             RdpeaiPdu::Version(VersionPdu::new(Version::V2)),
