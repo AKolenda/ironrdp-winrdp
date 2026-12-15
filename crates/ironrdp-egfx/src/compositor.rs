@@ -2327,6 +2327,10 @@ mod tests {
         c.apply_bitmap(1, &rect(0, 0, 64, 32), &[0x42; 64 * 32 * 4]);
         c.end_frame();
         assert_eq!(c.allocated_bytes, MAX_COMPOSITOR_BYTES);
+        // A 64-byte cache store still cannot fit after giving up the descriptor.
+        // Refusing the store must leave the borrowed repaint intact.
+        c.surface_to_cache(1, 7, 123, &rect(0, 0, 4, 4));
+        assert!(c.cache.is_empty());
         let pixels = c.surfaces[&1].data.as_ptr();
         {
             let mut views = c.drain_output_views();
@@ -2527,6 +2531,23 @@ mod tests {
         });
         check(|c| c.map_surface_to_window(1, 7, (1, 1), (1, 1)));
         check(|c| c.create_surface(1, 1, 1));
+    }
+
+    // oracle: mutant accepting damage from a deleted surface when the replacement has none.
+    #[test]
+    fn a_refused_mapping_cannot_inherit_damage_from_the_deleted_surface() {
+        let mut c = Compositor::default();
+        c.reset(4, 2);
+        c.create_surface(1, 4, 1);
+        c.map_surface(1, 0, 0);
+        c.delete_surface(1);
+        c.create_surface(1, 2, 2);
+        // The pending 4x1 row is the only descriptor that fits.
+        assert!(c.reserve_for_surface(1, MAX_COMPOSITOR_BYTES - c.allocated_bytes));
+        c.map_surface(1, 0, 0);
+        c.end_frame();
+        assert!(c.drain_output_views().next().is_none());
+        assert_eq!(c.allocated_bytes, MAX_COMPOSITOR_BYTES - size_of::<DirtyRegion>());
     }
 
     // oracle: mutant projecting an old 16-byte row through the new eight-byte stride.
@@ -2812,6 +2833,51 @@ mod tests {
         assert_eq!(updates[0].data, [6; 4]);
         assert_eq!(c.cache_entries().first().unwrap().data, [5; 16]);
         assert_eq!(c.allocated_bytes, resident + 16);
+    }
+
+    // oracle: mutant releasing a discarded frame's descriptors or snapshots from surviving cache bytes.
+    #[test]
+    fn draining_after_a_reset_preserves_the_retained_cache_charge() {
+        let mut c = Compositor::default();
+        c.reset(4, 4);
+        c.create_surface(1, 4, 4);
+        c.map_surface(1, 0, 0);
+        c.surface_to_cache(1, 7, 123, &rect(0, 0, 4, 4));
+        c.end_frame();
+
+        c.reset(2, 2);
+        assert_eq!(c.drain_output_views().count(), 0);
+        assert_eq!(c.cache[&7].data.len(), 64);
+        assert_eq!(c.allocated_bytes, 64);
+        c.evict_cache_entry(7);
+        assert_eq!(c.allocated_bytes, 0);
+    }
+
+    // oracle: mutant snapshotting a borrow-only repaint on an empty EndFrame.
+    #[test]
+    fn an_empty_frame_preserves_a_repaint_that_only_fits_as_borrowed_rows() {
+        let mut c = Compositor::default();
+        c.reset(4, 4);
+        c.create_surface(1, 4, 4);
+        c.map_surface(1, 0, 0);
+        c.end_frame();
+        drop(c.drain_output_views());
+        // Leave room for a descriptor but no copy of the 64-byte surface.
+        let resident = MAX_COMPOSITOR_BYTES - size_of::<DirtyRegion>();
+        assert!(c.reserve_for_surface(1, resident - c.allocated_bytes));
+        c.apply_bitmap(1, &rect(0, 0, 4, 4), &[7; 64]);
+        c.end_frame();
+        c.end_frame();
+
+        {
+            let mut views = c.drain_output_views();
+            let view = views.next().unwrap();
+            assert_eq!(view.region, rect(0, 0, 4, 4));
+            assert!(matches!(view.data, Cow::Borrowed(_)));
+            assert_eq!(view.data.as_ref(), [7; 64]);
+            assert!(views.next().is_none());
+        }
+        assert_eq!(c.allocated_bytes, resident);
     }
 
     // oracle: mutant forcing a desktop copy because a sibling needs scaling or a window drain.
