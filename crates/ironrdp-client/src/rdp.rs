@@ -102,6 +102,7 @@ use ironrdp_rdpewa_native::{WindowsRdpewaBackend, WindowsRdpewaSessionState};
 use crate::config::{Config, RDCleanPathConfig, Transport};
 use crate::framebuffer::SharedFramebuffer;
 use crate::rail::{RailClient, RailControlEvent, RailEvent, RailInputEvent, RailSvcMessages};
+use crate::tcp::connect_tcp;
 use ironrdp_rail::pdu::{ExecutePdu, ExecuteResultPdu};
 
 // ── Public event types ────────────────────────────────────────────────────────
@@ -3758,37 +3759,6 @@ async fn bootstrap_udp_transport(
 }
 
 pub(crate) type ConnectOutput = (ConnectionOutcome, UpgradedFramed, UdpTunnel);
-
-// Even with graphics on UDP, key releases, button edges and display changes
-// use the main TCP stream. Do not hold them for a previous write's ACK.
-fn interactive_tcp(stream: TcpStream) -> TcpStream {
-    if let Err(error) = stream.set_nodelay(true) {
-        warn!(%error, "Could not enable TCP_NODELAY for interactive input");
-    }
-    stream
-}
-
-/// Opens a TCP connection, abandoning each resolved address after `attempt_timeout`.
-async fn connect_tcp(dest: &str, attempt_timeout: Option<Duration>) -> io::Result<TcpStream> {
-    let Some(attempt_timeout) = attempt_timeout else {
-        return TcpStream::connect(dest).await.map(interactive_tcp);
-    };
-
-    let mut last_error = None;
-    for address in tokio::net::lookup_host(dest).await? {
-        match tokio::time::timeout(attempt_timeout, TcpStream::connect(address)).await {
-            Ok(Ok(stream)) => return Ok(interactive_tcp(stream)),
-            Ok(Err(error)) => last_error = Some(error),
-            Err(_) => {
-                last_error = Some(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("{address} did not accept the connection within {attempt_timeout:?}"),
-                ));
-            }
-        }
-    }
-    Err(last_error.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{dest} resolved to no address"))))
-}
 
 /// Direct TCP → TLS connection (no gateway).
 async fn connect_direct(
@@ -8526,6 +8496,15 @@ mod tests {
             for timeout in [Some(Duration::from_secs(5)), None] {
                 let stream = connect_tcp(&address, timeout).await.expect("connect to loopback");
                 assert!(stream.nodelay().expect("read TCP_NODELAY"));
+                let socket = socket2::SockRef::from(&stream);
+                assert!(socket.keepalive().expect("read SO_KEEPALIVE"));
+                #[cfg(target_os = "linux")]
+                {
+                    assert_eq!(socket.tcp_keepalive_time().unwrap(), Duration::from_secs(30));
+                    assert_eq!(socket.tcp_keepalive_interval().unwrap(), Duration::from_secs(10));
+                    assert_eq!(socket.tcp_keepalive_retries().unwrap(), 3);
+                    assert_eq!(socket.tcp_user_timeout().unwrap(), Some(Duration::from_secs(60)));
+                }
             }
 
             drop(listener);

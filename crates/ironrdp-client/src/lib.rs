@@ -44,6 +44,7 @@ pub use ironrdp_rail::client as rail;
 #[cfg(feature = "rail-dvc")]
 mod rail_dvc;
 pub mod rdp;
+mod tcp;
 #[cfg(feature = "telemetry")]
 pub mod telemetry;
 #[cfg(feature = "text-input")]
