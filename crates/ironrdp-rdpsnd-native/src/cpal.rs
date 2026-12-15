@@ -603,7 +603,8 @@ fn run_stream(
         };
         let device_id = device::device_id(&device);
 
-        let stream = match build_stream(&device, config, &playout, shared, volume) {
+        let stream = match device::open_stream(config, |config| build_stream(&device, config, &playout, shared, volume))
+        {
             Ok(stream) => stream,
             Err(e) => {
                 if !reported_failure {

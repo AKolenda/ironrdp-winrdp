@@ -15,6 +15,26 @@ pub(crate) const DEVICE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Delay before a stream thread retries a device that failed to open.
 pub(crate) const DEVICE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Linux audio servers can choose a period longer than the whole playout
+/// target. Ask for 10 ms callbacks, keeping the device default as a fallback.
+pub(crate) fn open_stream<T, E>(
+    config: &cpal::StreamConfig,
+    mut open: impl FnMut(&cpal::StreamConfig) -> Result<T, E>,
+) -> Result<T, E> {
+    if cfg!(target_os = "linux") && config.buffer_size == cpal::BufferSize::Default {
+        let frames = config.sample_rate.div_ceil(100).max(1);
+        let preferred = cpal::StreamConfig {
+            buffer_size: cpal::BufferSize::Fixed(frames),
+            ..config.clone()
+        };
+        if let Ok(stream) = open(&preferred) {
+            return Ok(stream);
+        }
+        debug!(frames, "Audio device declined the requested period, trying its default");
+    }
+    open(config)
+}
+
 /// Direction of an audio device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
@@ -226,6 +246,28 @@ fn default_device(host: &cpal::Host, direction: Direction) -> Option<cpal::Devic
 mod tests {
     use super::*;
     use std::sync::{Arc, mpsc};
+
+    // oracle: Linux callbacks should cover 10 ms at the device rate,
+    // but a driver with a fixed period must still be usable.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unsupported_short_period_falls_back_to_the_driver_default() {
+        let config = cpal::StreamConfig {
+            channels: 2,
+            sample_rate: 44_100,
+            buffer_size: cpal::BufferSize::Default,
+        };
+        let mut attempts = Vec::new();
+        let result = open_stream(&config, |request| {
+            attempts.push(request.buffer_size);
+            match request.buffer_size {
+                cpal::BufferSize::Default => Ok(()),
+                cpal::BufferSize::Fixed(_) => Err("unsupported"),
+            }
+        });
+        assert_eq!(result, Ok(()));
+        assert_eq!(attempts, [cpal::BufferSize::Fixed(441), cpal::BufferSize::Default]);
+    }
 
     // oracle: regression #2469 stop requests must end the capture worker at its next wake-up
     #[test]

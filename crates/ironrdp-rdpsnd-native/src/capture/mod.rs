@@ -1,3 +1,5 @@
+mod convert;
+
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::sync::{Arc, Mutex, mpsc};
@@ -44,7 +46,8 @@ pub struct CaptureConfig {
 
 /// CPAL-backed MS-RDPEAI capture handler.
 ///
-/// The device records 16-bit PCM in the format the server's Open PDU requests. Each capture packet
+/// The device records in the requested format when possible. A fixed-rate mono or stereo
+/// microphone can also feed the negotiated 16-bit PCM stream by conversion. Each capture packet
 /// of `FramesPerPacket` frames is then encoded to the negotiated format (PCM, G.711 or ADPCM)
 /// before it is sent. A format change that keeps the sample rate and channel count switches the
 /// encoder in place; one that does not restarts capture at the new parameters.
@@ -63,7 +66,6 @@ pub struct RdpeaiCaptureBackend {
 struct SinkState {
     sink: AudioPacketSink,
     packet_size: usize,
-    buffer: Vec<u8>,
     /// Encoder for the negotiated format; `None` sends the captured PCM as is.
     encoder: Option<AudioEncoder>,
     /// Samples of the packet being encoded, reused across packets.
@@ -214,7 +216,7 @@ impl RdpeaiCaptureBackend {
             let Some(state) = guard.as_mut() else {
                 return Ok(false);
             };
-            state.buffer.clear();
+            state.pcm.clear();
             state.encoder = encoder;
             // INVARIANT: No new-format packet is enqueued before confirmation completes.
             confirm()?;
@@ -295,7 +297,7 @@ impl RdpeaiCaptureHandler for RdpeaiCaptureBackend {
         packet_size: usize,
         sink: AudioPacketSink,
     ) -> i32 {
-        if packet_size == 0 || packet_size > MAX_DATA_PACKET_SIZE {
+        if packet_size == 0 || !packet_size.is_multiple_of(2) || packet_size > MAX_DATA_PACKET_SIZE {
             warn!(packet_size, "Refusing capture open with invalid packet size");
             return OpenReplyPdu::E_FAIL;
         }
@@ -308,8 +310,8 @@ impl RdpeaiCaptureHandler for RdpeaiCaptureBackend {
             }
         };
 
-        let mut buffer = Vec::new();
-        if buffer.try_reserve_exact(packet_size.saturating_mul(2)).is_err() {
+        let mut pcm = Vec::new();
+        if pcm.try_reserve_exact(packet_size / 2).is_err() {
             warn!(packet_size, "Refusing capture open: packet buffer allocation failed");
             return OpenReplyPdu::E_FAIL;
         }
@@ -322,9 +324,8 @@ impl RdpeaiCaptureHandler for RdpeaiCaptureBackend {
             *guard = Some(SinkState {
                 sink,
                 packet_size,
-                buffer,
                 encoder,
-                pcm: Vec::new(),
+                pcm,
             });
         }
 
@@ -428,7 +429,7 @@ fn same_rate_and_channels(a: &AudioFormat, b: &AudioFormat) -> bool {
 
 /// Split complete fixed-size capture packets out of `buffer`.
 ///
-/// Used by the CPAL callback path and exposed for unit tests (`test = false` on this crate).
+/// Retained for callers that already have a byte buffer. The native callback holds PCM samples.
 #[doc(hidden)]
 pub fn take_capture_packets(buffer: &mut Vec<u8>, packet_size: usize) -> Vec<Vec<u8>> {
     if packet_size == 0 {
@@ -501,15 +502,21 @@ fn run_capture(
     debug!("AUDIO_INPUT capture stream stopped");
 }
 
-fn f32_to_i16(sample: f32) -> i16 {
-    let clamped = sample.clamp(-1.0, 1.0);
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::as_conversions,
-        reason = "f32 sample scaled into i16 PCM range after clamp"
-    )]
-    {
-        (clamped * 32767.0) as i16
+// Select once at stream creation. The callback reads the native slice in
+// place and converts it directly into the negotiated 16-bit capture packet.
+type ReadPcm = fn(&cpal::Data, &Mutex<Option<SinkState>>, Option<&mut convert::Converter>, &CaptureStopSignal);
+
+fn read_pcm<T: cpal::SizedSample>(
+    data: &cpal::Data,
+    sink_state: &Mutex<Option<SinkState>>,
+    converter: Option<&mut convert::Converter>,
+    stop_requested: &CaptureStopSignal,
+) where
+    i16: cpal::FromSample<T>,
+{
+    if let Some(samples) = data.as_slice::<T>() {
+        let pcm = samples.iter().copied().map(cpal::Sample::to_sample::<i16>);
+        push_samples(sink_state, pcm, converter, stop_requested);
     }
 }
 
@@ -526,92 +533,95 @@ fn build_input_stream(
         move |error| device::stream_error(Direction::Input, error, &device_lost, &capture_thread)
     };
 
-    // Prefer native i16; fall back to f32→i16 so CoreAudio / float WASAPI hosts still work.
-    let i16_result = device.build_input_stream(
-        config,
-        {
-            let sink_state = Arc::clone(sink_state);
-            let stop_requested = stop_requested.clone();
-            move |data: &[i16], _| push_samples(&sink_state, data.iter().copied(), &stop_requested)
-        },
-        err_fn.clone(),
-        None,
-    );
+    let build = |source: &StreamConfig, format: cpal::SampleFormat| {
+        let read: ReadPcm = match format {
+            cpal::SampleFormat::I8 => read_pcm::<i8>,
+            cpal::SampleFormat::I16 => read_pcm::<i16>,
+            cpal::SampleFormat::I24 => read_pcm::<cpal::I24>,
+            cpal::SampleFormat::I32 => read_pcm::<i32>,
+            cpal::SampleFormat::I64 => read_pcm::<i64>,
+            cpal::SampleFormat::U8 => read_pcm::<u8>,
+            cpal::SampleFormat::U16 => read_pcm::<u16>,
+            cpal::SampleFormat::U24 => read_pcm::<cpal::U24>,
+            cpal::SampleFormat::U32 => read_pcm::<u32>,
+            cpal::SampleFormat::U64 => read_pcm::<u64>,
+            cpal::SampleFormat::F32 => read_pcm::<f32>,
+            cpal::SampleFormat::F64 => read_pcm::<f64>,
+            _ => return Err(format!("unsupported microphone sample format: {format}")),
+        };
+        let mut converter = if source.channels != config.channels || source.sample_rate != config.sample_rate {
+            Some(convert::Converter::new(source, config).ok_or_else(|| "unsupported capture layout".to_owned())?)
+        } else {
+            None
+        };
+        let sink_state = Arc::clone(sink_state);
+        let stop_requested = stop_requested.clone();
+        device
+            .build_input_stream_raw(
+                source,
+                format,
+                move |data, _| read(data, &sink_state, converter.as_mut(), &stop_requested),
+                err_fn.clone(),
+                None,
+            )
+            .map_err(|error| error.to_string())
+    };
 
-    match i16_result {
-        Ok(stream) => Ok(stream),
-        Err(i16_error) => {
-            debug!(%i16_error, "I16 input stream unsupported; trying F32");
-            let sink_state = Arc::clone(sink_state);
-            let stop_requested = stop_requested.clone();
-            device
-                .build_input_stream(
-                    config,
-                    move |data: &[f32], _| {
-                        push_samples(&sink_state, data.iter().copied().map(f32_to_i16), &stop_requested)
-                    },
-                    err_fn,
-                    None,
-                )
-                .map_err(|f32_error| {
-                    format!("could not build the audio input stream (i16: {i16_error}; f32: {f32_error})")
-                })
-        }
-    }
+    let requested = device::open_stream(config, |source| {
+        build(source, cpal::SampleFormat::I16).or_else(|_| build(source, cpal::SampleFormat::F32))
+    });
+    requested.or_else(|error| {
+        // A USB microphone may be mono-only or have a fixed clock. Convert
+        // its native format without changing what was negotiated with Windows.
+        let native = device.default_input_config().map_err(|_| error.clone())?;
+        let format = native.sample_format();
+        let source = native.config();
+        debug!(?source, ?format, %error, "Trying the microphone's native layout");
+        device::open_stream(&source, |source| build(source, format))
+    })
 }
 
 fn push_samples(
-    sink_state: &Arc<Mutex<Option<SinkState>>>,
-    samples: impl ExactSizeIterator<Item = i16>,
+    sink_state: &Mutex<Option<SinkState>>,
+    samples: impl Iterator<Item = i16>,
+    converter: Option<&mut convert::Converter>,
     stop_requested: &CaptureStopSignal,
 ) {
     if stop_requested.is_requested() {
         return;
     }
 
-    // The packets are encoded and handed to the sink under the lock, so a format change, which takes
-    // the same lock, separates the packets of the old encoding from those of the new one. The sink
-    // only queues the packets for the session loop (a non-blocking `try_send`).
-    //
-    // Unlike playback, this callback allocates: each packet leaves as an owned buffer for the uplink.
-    // A packet is one `FramesPerPacket` chunk (tens of milliseconds) and ADPCM or G.711 encoding of
-    // it is a single pass, and an overrun here only drops input samples rather than glitching what
-    // the user hears.
+    // The format change and its confirmation use the same lock. Keep one
+    // partially filled PCM packet between callbacks, with no intermediate
+    // byte copies or allocations proportional to the device period.
     let Ok(mut guard) = sink_state.lock() else {
         return;
     };
     let Some(state) = guard.as_mut() else {
         return;
     };
-    state.buffer.reserve(samples.len().saturating_mul(2));
-    for sample in samples {
-        state.buffer.extend_from_slice(&sample.to_le_bytes());
-    }
-
-    for packet in take_capture_packets(&mut state.buffer, state.packet_size) {
-        if stop_requested.is_requested() {
-            break;
-        }
-
-        let packet = match state.encoder.as_mut() {
-            None => packet,
-            Some(encoder) => {
-                state.pcm.clear();
-                state.pcm.extend(
-                    packet
-                        .chunks_exact(2)
-                        .map(|sample| i16::from_le_bytes([sample[0], sample[1]])),
-                );
-                let mut wave_data = Vec::with_capacity(packet.len());
-                encoder.encode(&state.pcm, &mut wave_data);
-                // A packet shorter than one block leaves nothing to send until the next one.
-                if wave_data.is_empty() {
-                    continue;
+    let submit = |sample| {
+        state.pcm.push(sample);
+        if state.pcm.len() == state.packet_size / 2 {
+            let mut packet = Vec::with_capacity(state.packet_size);
+            if let Some(encoder) = state.encoder.as_mut() {
+                encoder.encode(&state.pcm, &mut packet);
+            } else {
+                for sample in &state.pcm {
+                    packet.extend_from_slice(&sample.to_le_bytes());
                 }
-                wave_data
             }
-        };
-        (state.sink)(packet);
+            state.pcm.clear();
+            // A compressed block may span more than one capture packet.
+            if !packet.is_empty() && !stop_requested.is_requested() {
+                (state.sink)(packet);
+            }
+        }
+    };
+    if let Some(converter) = converter {
+        converter.push(samples, submit);
+    } else {
+        samples.for_each(submit);
     }
 }
 
@@ -644,6 +654,28 @@ mod tests {
         assert!(backend.wait_for_stream_start(ready_rx).is_err());
     }
 
+    // oracle: Open fixes the PCM payload size across callbacks. Data is
+    // little-endian, including negative values split across two callbacks.
+    #[test]
+    fn partial_callbacks_form_whole_packets_without_replaying_after_stop() {
+        let (tx, rx) = mpsc::channel();
+        let state = Mutex::new(Some(SinkState {
+            sink: Box::new(move |bytes| tx.send(bytes).unwrap()),
+            packet_size: 4,
+            encoder: None,
+            pcm: Vec::with_capacity(2),
+        }));
+        let stop = CaptureStopSignal::new();
+        push_samples(&state, [0x1234].into_iter(), None, &stop);
+        assert!(rx.try_recv().is_err());
+        push_samples(&state, [-2, i16::MIN, i16::MAX, 3].into_iter(), None, &stop);
+        assert_eq!(rx.try_recv().unwrap(), [0x34, 0x12, 0xfe, 0xff]);
+        assert_eq!(rx.try_recv().unwrap(), [0, 0x80, 0xff, 0x7f]);
+        stop.request_stop();
+        push_samples(&state, [4].into_iter(), None, &stop);
+        assert!(rx.try_recv().is_err());
+    }
+
     // oracle: spec MS-RDPEAI §3.2.5.3.2
     #[test]
     fn format_confirmation_precedes_concurrent_capture() {
@@ -655,7 +687,6 @@ mod tests {
         *backend.sink_state.lock().unwrap() = Some(SinkState {
             sink: Box::new(move |_| packet_events.lock().unwrap().push("data")),
             packet_size: 4,
-            buffer: Vec::new(),
             encoder: None,
             pcm: Vec::new(),
         });
@@ -676,7 +707,7 @@ mod tests {
             let finished_tx = finished_tx.clone();
             worker = Some(thread::spawn(move || {
                 started_tx.send(()).unwrap();
-                push_samples(&sink_state, [1i16, 2].into_iter(), &stop_signal);
+                push_samples(&sink_state, [1i16, 2].into_iter(), None, &stop_signal);
                 finished_tx.send(()).unwrap();
             }));
             started_rx.recv().unwrap();
