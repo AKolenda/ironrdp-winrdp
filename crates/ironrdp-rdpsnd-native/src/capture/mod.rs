@@ -18,14 +18,9 @@ use crate::device::{self, DeviceSelector, Direction};
 /// Highest default sample rate offered by the native capture backend, in samples per second.
 const MAX_CAPTURE_SAMPLE_RATE: u32 = 48_000;
 
-/// Allow cold CoreAudio startup to exceed 250 ms without reporting a spurious Open failure.
-/// Cleanup still joins the worker, so a blocked driver can exceed this deadline.
-#[cfg(not(target_os = "linux"))]
+/// A cold device or a headset switching profiles can take longer than 250 ms.
+/// The native client waits on the capture control worker, away from the session loop.
 const STREAM_START_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// Preserve the existing startup deadline for ALSA capture.
-#[cfg(target_os = "linux")]
-const STREAM_START_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// `KSDATAFORMAT_SUBTYPE_PCM` (`{00000001-0000-0010-8000-00aa00389b71}`).
 ///
@@ -463,6 +458,9 @@ fn run_capture(
             .ok_or_else(|| format!("audio input device {selector} not found"))
             .and_then(|device| {
                 let stream = build_input_stream(&device, config, sink_state, &device_lost, stop_requested)?;
+                if stop_requested.is_requested() || ended.load(Ordering::Acquire) {
+                    return Err("audio input was closed during startup".to_owned());
+                }
                 stream
                     .play()
                     .map_err(|error| format!("could not start the audio input stream: {error}"))?;
@@ -631,7 +629,6 @@ mod tests {
 
     // oracle: regression #2469
     // Cold CoreAudio startup reached 348 ms before the stream became ready.
-    #[cfg(not(target_os = "linux"))]
     #[test]
     fn cold_stream_start_is_not_rejected_after_250_ms() {
         let mut backend = RdpeaiCaptureBackend::new();

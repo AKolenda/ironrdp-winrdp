@@ -7,6 +7,8 @@
 //! [MS-RDPEA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/bea2d5cf-e3b9-4419-92e5-0e074ff9bc5b
 //! [MS-RDPEAI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeai/2eb8be0c-4f17-418b-9911-edb8d2ffcde5
 
+mod capture;
+
 use core::time::Duration;
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -15,7 +17,7 @@ use std::time::Instant;
 
 use ironrdp_dvc::{DrdynvcClient, DvcChannelListener, DvcClientProcessor, DvcMessageBatch};
 use ironrdp_pdu::pdu_other_err;
-use ironrdp_rdpeai::client::{PduResult, RdpeaiClient, UplinkKind};
+use ironrdp_rdpeai::client::{PduResult, UplinkKind};
 use ironrdp_rdpsnd::client::{Clock, DVC_CHANNEL_NAME, LOSSY_DVC_CHANNEL_NAME, RdpsndClientHandler, RdpsndDvcState};
 use ironrdp_rdpsnd::pdu::{AudioFormat, AudioFormatFlags, PitchPdu, QualityMode, VolumePdu};
 use ironrdp_rdpsnd_native::capture::CaptureConfig;
@@ -171,7 +173,10 @@ impl AudioInputQueue {
     const CAPACITY: usize = 8;
     const MAX_AGE: Duration = Duration::from_millis(250);
 
-    fn push(&self, channel: &Arc<()>, kind: UplinkKind, batch: DvcMessageBatch) -> PduResult<()> {
+    fn push(&self, channel: &Weak<()>, kind: UplinkKind, batch: DvcMessageBatch) -> PduResult<()> {
+        if channel.strong_count() == 0 {
+            return Ok(());
+        }
         let mut packets = self.packets.lock().unwrap_or_else(PoisonError::into_inner);
         if packets.len() == Self::CAPACITY {
             packets.retain(|packet| packet.channel.strong_count() != 0);
@@ -188,7 +193,7 @@ impl AudioInputQueue {
             }
         }
         packets.push_back(AudioInputPacket {
-            channel: Arc::downgrade(channel),
+            channel: channel.clone(),
             kind,
             queued: Instant::now(),
             batch,
@@ -248,15 +253,13 @@ impl DvcChannelListener for AudioInputListener {
         ironrdp_rdpeai::CHANNEL_NAME
     }
 
-    fn create(&mut self, _channel_id: ironrdp_dvc::DynamicChannelId) -> Option<Box<dyn DvcClientProcessor>> {
-        let queue = Arc::clone(&self.queue);
-        let channel = Arc::new(());
-        let processor = RdpeaiClient::with_batch_uplink(
-            Box::new(RdpeaiCaptureBackend::with_config(self.config.capture())),
-            Box::new(move |kind, batch| queue.push(&channel, kind, batch)),
-        )
-        .with_ordered_replies();
-        Some(Box::new(processor))
+    fn create(&mut self, channel_id: ironrdp_dvc::DynamicChannelId) -> Option<Box<dyn DvcClientProcessor>> {
+        let backend = RdpeaiCaptureBackend::with_config(self.config.capture());
+        let stop = backend.stop_signal();
+        let channel = capture::CaptureChannel::spawn(channel_id, Arc::clone(&self.queue), Box::new(backend), stop)
+            .inspect_err(|error| tracing::warn!(%error, "Could not start microphone worker"))
+            .ok()?;
+        Some(Box::new(channel))
     }
 
     fn is_available(&self) -> bool {
@@ -278,10 +281,16 @@ mod tests {
     fn saturated_capture_preserves_control_and_the_latest_complete_packets() {
         let queue = AudioInputQueue::default();
         let channel = Arc::new(());
-        queue.push(&channel, UplinkKind::Samples, batch(1)).unwrap();
-        queue.push(&channel, UplinkKind::Control, batch(2)).unwrap();
+        queue
+            .push(&Arc::downgrade(&channel), UplinkKind::Samples, batch(1))
+            .unwrap();
+        queue
+            .push(&Arc::downgrade(&channel), UplinkKind::Control, batch(2))
+            .unwrap();
         for id in 3..=20 {
-            queue.push(&channel, UplinkKind::Samples, batch(id)).unwrap();
+            queue
+                .push(&Arc::downgrade(&channel), UplinkKind::Samples, batch(id))
+                .unwrap();
         }
         let received = core::iter::from_fn(|| queue.pop(Instant::now()))
             .map(|batch| batch.channel_id())
@@ -294,12 +303,20 @@ mod tests {
     fn closed_channels_and_stale_samples_are_not_replayed() {
         let queue = AudioInputQueue::default();
         let old = Arc::new(());
-        queue.push(&old, UplinkKind::Control, batch(7)).unwrap();
-        queue.push(&old, UplinkKind::Samples, batch(7)).unwrap();
+        queue
+            .push(&Arc::downgrade(&old), UplinkKind::Control, batch(7))
+            .unwrap();
+        queue
+            .push(&Arc::downgrade(&old), UplinkKind::Samples, batch(7))
+            .unwrap();
         drop(old);
         let current = Arc::new(());
-        queue.push(&current, UplinkKind::Control, batch(7)).unwrap();
-        queue.push(&current, UplinkKind::Samples, batch(7)).unwrap();
+        queue
+            .push(&Arc::downgrade(&current), UplinkKind::Control, batch(7))
+            .unwrap();
+        queue
+            .push(&Arc::downgrade(&current), UplinkKind::Samples, batch(7))
+            .unwrap();
         let now = Instant::now() + Duration::from_secs(1);
         assert_eq!(queue.pop(now).unwrap().channel_id(), 7);
         assert!(queue.pop(now).is_none());
@@ -317,7 +334,9 @@ mod tests {
             () = core::future::ready(()) => {}
         }
         for id in 1..=4 {
-            queue.push(&channel, UplinkKind::Samples, batch(id)).unwrap();
+            queue
+                .push(&Arc::downgrade(&channel), UplinkKind::Samples, batch(id))
+                .unwrap();
         }
         for expected in 1..=4 {
             tokio::select! {
