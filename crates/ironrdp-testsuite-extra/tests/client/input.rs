@@ -1,4 +1,7 @@
+use core::task::Poll;
+
 use ironrdp_client::rdp::{RdpInputEvent, RdpInputSender};
+use tokio::sync::{mpsc, watch};
 
 #[test]
 fn input_sender_reservation_prevents_state_changes_without_queue_capacity() {
@@ -14,4 +17,165 @@ fn input_sender_reservation_prevents_state_changes_without_queue_capacity() {
     });
 
     assert!(matches!(receiver.try_recv(), Ok(RdpInputEvent::Resize { .. })));
+}
+
+fn connection() -> ironrdp_connector::ConnectionResult {
+    use ironrdp_client::config::{ConfigBuilder, Destination};
+    use ironrdp_connector::connection_activation::ConnectionActivationFactory;
+    use ironrdp_pdu::rdp::capability_sets::{InputFlags, MajorPlatformType};
+
+    let config = ConfigBuilder::new()
+        .with_destination(Destination::from_parts("input.invalid", 3389))
+        .with_username("user")
+        .with_password(String::new())
+        .with_client_build(1)
+        .with_client_dir(r"C:\")
+        .with_platform(MajorPlatformType::WINDOWS)
+        .with_client_name("client")
+        .build()
+        .unwrap();
+    let connector = ironrdp_client::__test_build_connector(&config, None).unwrap();
+    ironrdp_connector::ConnectionResult {
+        selected_protocol: ironrdp_pdu::nego::SecurityProtocol::SSL,
+        kerberos_authenticated: false,
+        io_channel_id: 1003,
+        user_channel_id: 1002,
+        message_channel_id: None,
+        share_id: 0x103ea,
+        static_channels: connector.static_channels,
+        desktop_size: ironrdp_connector::DesktopSize { width: 128, height: 96 },
+        input_flags: InputFlags::FASTPATH_INPUT,
+        enable_server_pointer: false,
+        pointer_software_rendering: false,
+        refresh_rect_support: false,
+        suppress_output_support: false,
+        window_support_level: None,
+        rail_support_level: None,
+        drawing_orders_color_depth: None,
+        monitor_layout: None,
+        network_characteristics: None,
+        activation_factory: ConnectionActivationFactory::new(connector.config, 1003, 1002),
+        compression_type: None,
+        server_rdp_version: ironrdp_pdu::gcc::RdpVersion::V5_PLUS,
+    }
+}
+
+// oracle: mutant suppressing user shutdown after an input burst.
+#[tokio::test(start_paused = true)]
+async fn user_close_after_queued_input_ends_the_session_cleanly() {
+    for _ in 0..16 {
+        let (_channels, channel) = mpsc::unbounded_channel();
+        let (stop, close) = watch::channel(false);
+        let result = after_queued_input(channel, close, || stop.send(true).unwrap()).await;
+        assert!(matches!(result, Poll::Ready(Ok(true))));
+    }
+}
+
+// oracle: mutant treating loss of the clipboard channel as a user close.
+#[tokio::test(start_paused = true)]
+async fn clipboard_channel_loss_after_queued_input_reports_an_error() {
+    for _ in 0..16 {
+        let (channels, channel) = mpsc::unbounded_channel();
+        let (_stop, close) = watch::channel(false);
+        let result = after_queued_input(channel, close, || drop(channels)).await;
+        assert!(matches!(
+            result,
+            Poll::Ready(Err(err)) if err.to_string().contains("clipboard event channel closed")
+        ));
+    }
+}
+
+// oracle: mutant omitting either read guard lets that transport take bytes before the input write.
+// Each test repeats the race because Tokio varies the polling order of ready branches.
+async fn after_queued_input(
+    channel: mpsc::UnboundedReceiver<RdpInputEvent>,
+    close: watch::Receiver<bool>,
+    finish: impl FnOnce(),
+) -> Poll<ironrdp_session::SessionResult<bool>> {
+    use core::pin::Pin;
+    use core::task::{Context, Waker};
+
+    use ironrdp_pdu::input::MousePdu;
+    use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent, KeyboardFlags};
+    use ironrdp_pdu::input::mouse::PointerFlags;
+    use ironrdp_rdpeudp_tokio::UdpTransport;
+    use tokio::io::{AsyncReadExt as _, AsyncWrite as _, AsyncWriteExt as _};
+
+    let motion = FastPathInputEvent::MouseEvent(MousePdu {
+        flags: PointerFlags::MOVE,
+        number_of_wheel_rotation_units: 0,
+        x_position: 15,
+        y_position: 32,
+    });
+    let keys = vec![
+        FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x1e),
+        FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x1e),
+    ];
+    let encode = |events| ironrdp_core::encode_vec(&FastPathInput::new(events).unwrap()).unwrap();
+    let expected = [encode(vec![motion]), encode(keys.clone())].concat();
+    let pointer = [0, 5, 6, 0, 0]; // TS_FP_UPDATE_PTR_DEFAULT
+    // A five-byte stream buffer blocks each write before the loop can read again.
+    // The timed move takes nine bytes and the key pair takes six.
+    assert_eq!(expected.len(), 3 * pointer.len());
+    let (tcp, mut peer) = tokio::io::duplex(pointer.len());
+    let (datagram, rx) = mpsc::channel(1);
+    let (tx, _out) = mpsc::channel(1);
+    let udp = UdpTransport::from_channels(rx, tx);
+    let (sender, input) = RdpInputSender::channel(1);
+    let mut session = Box::pin(ironrdp_client::rdp::__test_active_session(
+        connection(),
+        tcp,
+        udp,
+        sender.clone(),
+        input,
+        channel,
+        close,
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    // An idle select already checked its guards. Start a timed mouse write first.
+    assert!(session.as_mut().poll(&mut cx).is_pending());
+    sender
+        .try_send(RdpInputEvent::FastPath([motion].into_iter().collect()))
+        .unwrap();
+    assert!(session.as_mut().poll(&mut cx).is_pending());
+    let mut received = [0; 15];
+    assert!(
+        core::pin::pin!(peer.read_exact(&mut received[..1]))
+            .poll(&mut cx)
+            .is_pending()
+    );
+    tokio::time::advance(core::time::Duration::from_millis(10)).await;
+    assert!(session.as_mut().poll(&mut cx).is_pending());
+
+    // Both transports and the keyboard are ready before the next select begins.
+    let read = |peer: &mut tokio::io::DuplexStream, buffer: &mut [u8]| {
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            core::pin::pin!(peer.read_exact(buffer)).poll(&mut cx),
+            Poll::Ready(Ok(_))
+        ));
+    };
+    read(&mut peer, &mut received[..5]);
+    peer.write_all(&pointer).await.unwrap();
+    datagram.try_send(vec![1].into()).unwrap();
+    sender.try_send(RdpInputEvent::FastPath(keys.into())).unwrap();
+    assert!(session.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(datagram.capacity(), 0, "UDP ran ahead of input");
+    assert!(
+        Pin::new(&mut peer).poll_write(&mut cx, &pointer).is_pending(),
+        "TCP ran ahead of input"
+    );
+
+    // Let the next input write complete. Both reads must be eligible again.
+    read(&mut peer, &mut received[5..10]);
+    assert!(session.as_mut().poll(&mut cx).is_pending());
+    read(&mut peer, &mut received[10..]);
+    assert_eq!(received.as_slice(), expected);
+    assert_eq!(datagram.capacity(), 1, "UDP must resume");
+    assert!(matches!(
+        Pin::new(&mut peer).poll_write(&mut cx, &pointer),
+        Poll::Ready(Ok(5))
+    ));
+    finish();
+    session.as_mut().poll(&mut cx)
 }

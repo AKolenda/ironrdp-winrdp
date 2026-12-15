@@ -7672,6 +7672,54 @@ pub(crate) fn __test_remote_assistance_control(
     Ok(remote_assistance_control_iteration(active_stage, interact)?.outputs)
 }
 
+/// Run the active loop on already-connected in-memory transports.
+#[cfg(all(feature = "__test", feature = "udp"))]
+#[doc(hidden)]
+pub async fn __test_active_session(
+    connection: ConnectionResult,
+    tcp: tokio::io::DuplexStream,
+    udp: ironrdp_rdpeudp_tokio::UdpTransport,
+    sender: RdpInputSender,
+    mut input: mpsc::Receiver<RdpInputEvent>,
+    mut channel: mpsc::UnboundedReceiver<RdpInputEvent>,
+    mut close: watch::Receiver<bool>,
+) -> SessionResult<bool> {
+    let (output, _events) = crate::output_channel::output_channel(8);
+    let (_graceful, mut graceful) = watch::channel(false);
+    let tunnel = UdpTunnel {
+        transport: Some(udp),
+        ..Default::default()
+    };
+    Box::pin(active_session(
+        UpgradedFramed::new(Box::new(tcp)),
+        connection,
+        tunnel,
+        None,
+        &output,
+        None,
+        false,
+        ResizeFallback::default(),
+        &mut input,
+        &mut channel,
+        &mut close,
+        &mut graceful,
+        Some(Duration::from_millis(5)),
+        None,
+        &mut None,
+        &mut 0,
+        &sender,
+        #[cfg(feature = "telemetry")]
+        Instant::now(),
+    ))
+    .await
+    .map(|exit| {
+        matches!(
+            exit,
+            RdpControlFlow::TerminatedGracefully(GracefulDisconnectReason::UserInitiated)
+        )
+    })
+}
+
 #[cfg(feature = "__test")]
 pub(crate) fn __test_process_input(
     active_stage: &mut ActiveStage,
