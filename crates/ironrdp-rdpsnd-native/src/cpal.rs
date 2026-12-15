@@ -226,6 +226,8 @@ struct StreamShared {
     device_lost: AtomicBool,
     /// Frames discarded to cut a backlog, and underruns, counted by the device callback.
     skipped_frames: AtomicU64,
+    /// Frames that did not fit since the last device callback.
+    dropped_frames: AtomicU64,
     underruns: AtomicU64,
     /// Whether the stream's audio session applies the master volume, leaving only balance in software.
     session_volume: AtomicBool,
@@ -238,6 +240,7 @@ struct Playout {
     consumer: HeapCons<i16>,
     controller: PlayoutController,
     channels: usize,
+    startup_allowance: usize,
     scratch: Vec<i16>,
     shared: Arc<StreamShared>,
 }
@@ -252,7 +255,22 @@ impl Playout {
     fn fill(&mut self, data: &mut [i16]) {
         let channels = self.channels;
         let requested = data.len() / channels;
-        let buffered = self.consumer.occupied_len() / channels;
+        let lost = self.shared.dropped_frames.swap(0, Ordering::AcqRel);
+        let mut buffered = self.consumer.occupied_len() / channels;
+        // A cold headset can take seconds to open. Drift correction is
+        // intentionally slow and cannot catch up with that backlog. Keep
+        // the onset of short alerts, but start a continuous stream near
+        // the live edge. A full ring can also contain only stale audio.
+        let keep = self.controller.target().saturating_add(requested);
+        if lost != 0 || (self.controller.is_buffering() && buffered > keep.saturating_add(self.startup_allowance)) {
+            let fresh = keep.saturating_sub(usize::try_from(lost).unwrap_or(usize::MAX));
+            let discard = buffered.saturating_sub(fresh);
+            self.consumer.skip(discard * channels);
+            self.shared
+                .skipped_frames
+                .fetch_add(u64::try_from(discard).unwrap_or(u64::MAX), Ordering::Relaxed);
+            buffered -= discard;
+        }
 
         match self.controller.next_period(buffered, requested) {
             Period::Silence => data.fill(0),
@@ -354,6 +372,7 @@ impl RdpsndBackend {
             consumer,
             controller: PlayoutController::new(sample_rate, self.config.latency),
             channels,
+            startup_allowance: frames_in(self.config.latency.max(Duration::from_millis(100)), sample_rate),
             // A quarter of a second covers any device period in practice.
             scratch: Vec::with_capacity(frames_in(Duration::from_millis(250), sample_rate) * channels),
             shared: Arc::default(),
@@ -528,12 +547,18 @@ impl RdpsndClientHandler for RdpsndBackend {
 
         stream.decoded.clear();
         stream.decoder.decode(&data, &mut stream.decoded);
-        let written = stream.producer.push_slice(&stream.decoded);
-        if written < stream.decoded.len() {
-            warn!(
-                dropped_samples = stream.decoded.len() - written,
-                "Playback buffer full; dropping audio"
-            );
+        // Keep the ring frame-aligned. An incomplete last frame must
+        // not shift every later stereo pair by a channel.
+        let frames = stream.decoded.len() / stream.channels;
+        let written = stream.producer.push_slice(&stream.decoded[..frames * stream.channels]) / stream.channels;
+        if written < frames {
+            let missed = u64::try_from(frames - written).unwrap_or(u64::MAX);
+            if stream.shared.dropped_frames.fetch_add(missed, Ordering::Release) == 0 {
+                warn!(
+                    missed,
+                    "Playback buffer full, dropping audio until the device catches up"
+                );
+            }
         }
     }
 
@@ -738,4 +763,50 @@ fn build_stream(
     })?;
 
     Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn play_late(frames: usize, target: Duration) -> (usize, Vec<i16>) {
+        let (mut producer, consumer) = HeapRb::<i16>::new(48_000 * 2 * 2).split();
+        let mut playout = Playout {
+            consumer,
+            controller: PlayoutController::new(48_000, target),
+            channels: 2,
+            startup_allowance: frames_in(target.max(Duration::from_millis(100)), 48_000),
+            scratch: Vec::new(),
+            shared: Arc::default(),
+        };
+        let mut input = vec![100; frames * 2];
+        let last = frames.saturating_sub(frames_in(target, 48_000) + 480);
+        input[last * 2..].fill(200);
+        producer.push_slice(&input);
+        let mut output = vec![0; 480 * 2];
+        playout.fill(&mut output);
+        (producer.occupied_len() / 2, output)
+    }
+
+    // oracle: a continuous source delayed for two seconds has 96,000
+    // frames at 48 kHz. The first 10 ms callback consumes the current
+    // period and leaves the requested buffer, without replaying old sound.
+    #[test]
+    fn late_device_start_returns_to_the_requested_latency_in_one_callback() {
+        for latency in [50, 100, 200] {
+            let target = Duration::from_millis(latency);
+            let (remaining, output) = play_late(96_000, target);
+            assert_eq!(remaining, frames_in(target, 48_000));
+            assert!(output.iter().all(|&sample| sample == 200));
+        }
+    }
+
+    // oracle: a 70 ms notification with a 50 ms target fits the startup
+    // allowance. The first 10 ms of the notification must still play.
+    #[test]
+    fn normal_startup_keeps_the_onset_of_a_short_sound() {
+        let (remaining, output) = play_late(3_360, Duration::from_millis(50));
+        assert!(remaining >= 2_878);
+        assert_eq!(output[0], 100);
+    }
 }
