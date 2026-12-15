@@ -177,6 +177,19 @@ fn first_pixel_rgba(png_bytes: &[u8]) -> [u8; 4] {
     [buf[0], buf[1], buf[2], buf[3]]
 }
 
+// oracle: BITMAPV5HEADER.bV5AlphaMask names the bits carrying alpha.
+// With no such bits the high byte is padding, including when it is zero.
+#[test]
+fn dibv5_respects_absent_and_declared_alpha_masks() {
+    let png = encode_test_png(ColorType::Rgba, BitDepth::Eight, &[12, 34, 56, 0]);
+    let mut dib = png_to_cf_dibv5(&png).unwrap();
+    assert_eq!(first_pixel_rgba(&dibv5_to_png(&dib).unwrap()), [12, 34, 56, 0]);
+    dib[52..56].fill(0);
+    assert_eq!(first_pixel_rgba(&dibv5_to_png(&dib).unwrap()), [12, 34, 56, 255]);
+    dib[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+    assert_eq!(first_pixel_rgba(&dibv5_to_png(&dib).unwrap()), [12, 34, 56, 255]);
+}
+
 #[test]
 fn png_to_cf_dibv5_expands_grayscale_to_rgba() {
     // Regression test: `decode_png` used to omit `GRAY_TO_RGB`-equivalent handling, leaving a

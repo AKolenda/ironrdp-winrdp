@@ -632,7 +632,7 @@ pub fn validate_dibv5(input: &[u8]) -> Result<usize, BitmapError> {
 fn bgra_to_top_down_rgba(
     header: &BitmapInfoHeader,
     src_bitmap: &[u8],
-    preserve_alpha: bool,
+    alpha_mask: Option<u32>,
 ) -> Result<PngEncoderContext, BitmapError> {
     // DIB may be encoded bottom-up, but the format we target, PNG, is top-down.
     let should_flip_vertically = header.is_bottom_up();
@@ -644,7 +644,7 @@ fn bgra_to_top_down_rgba(
 
     let src_stride = rgb_bmp_stride(width, header.bit_count);
 
-    let (dst_color_type, dst_n_samples) = if preserve_alpha {
+    let (dst_color_type, dst_n_samples) = if alpha_mask.is_some() {
         (png::ColorType::Rgba, 4)
     } else {
         (png::ColorType::Rgb, 3)
@@ -668,44 +668,28 @@ fn bgra_to_top_down_rgba(
         &mut rows_normal
     };
 
-    // DIB stores BGRA colors while PNG uses RGBA.
-    // DIBv1 (CF_DIB) does not have alpha channel, and the fourth byte is always set to 0xFF.
-    // DIBv5 (CF_DIBV5) supports alpha channel, so we should preserve it if it is present.
-    let transform: fn((&mut [u8], &[u8])) = match (header.bit_count, dst_color_type) {
-        (24 | 32, png::ColorType::Rgb) => |(pixel_out, pixel_in)| {
-            pixel_out[0] = pixel_in[2];
-            pixel_out[1] = pixel_in[1];
-            pixel_out[2] = pixel_in[0];
-        },
-        (24, png::ColorType::Rgba) => |(pixel_out, pixel_in)| {
-            pixel_out[0] = pixel_in[2];
-            pixel_out[1] = pixel_in[1];
-            pixel_out[2] = pixel_in[0];
-            pixel_out[3] = 0xFF;
-        },
-        (32, png::ColorType::Rgba) => |(pixel_out, pixel_in)| {
-            pixel_out[0] = pixel_in[2];
-            pixel_out[1] = pixel_in[1];
-            pixel_out[2] = pixel_in[0];
-            pixel_out[3] = pixel_in[3];
-        },
-        _ => unreachable!("possible values are restricted by header validation and logic above"),
-    };
-
+    // An absent alpha mask means the fourth byte is padding. Windows can
+    // leave it zero, which would make the whole image disappear on paste.
+    let copy_alpha = alpha_mask == Some(0xFF00_0000) && src_n_samples == 4;
     // Per invariants: width * dst_n_samples <= 10_000 * 4 < u32::MAX
     #[expect(clippy::arithmetic_side_effects)]
     let dst_stride = usize::from(width) * dst_n_samples;
-
     let mut dst_bitmap = vec![0u8; dst_bitmap_len];
-
-    dst_bitmap
-        .chunks_exact_mut(dst_stride)
-        .zip(rows)
-        .for_each(|(dst_row, src_row)| {
-            let dst_pixels = dst_row.chunks_exact_mut(dst_n_samples);
-            let src_pixels = src_row.chunks_exact(src_n_samples);
-            dst_pixels.zip(src_pixels).for_each(transform);
-        });
+    for (dst_row, src_row) in dst_bitmap.chunks_exact_mut(dst_stride).zip(rows) {
+        if copy_alpha {
+            swap_red_blue(dst_row, src_row);
+        } else {
+            for (dst, src) in dst_row
+                .chunks_exact_mut(dst_n_samples)
+                .zip(src_row.chunks_exact(src_n_samples))
+            {
+                dst[..3].copy_from_slice(&[src[2], src[1], src[0]]);
+                if let Some(alpha) = dst.get_mut(3) {
+                    *alpha = 0xFF;
+                }
+            }
+        }
+    }
 
     Ok(PngEncoderContext {
         bitmap: dst_bitmap,
@@ -713,6 +697,12 @@ fn bgra_to_top_down_rgba(
         height,
         color_type: dst_color_type,
     })
+}
+
+fn swap_red_blue(dst: &mut [u8], src: &[u8]) {
+    for (out, pixel) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        out.copy_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+    }
 }
 
 fn encode_png(ctx: &PngEncoderContext) -> Result<Vec<u8>, BitmapError> {
@@ -724,6 +714,8 @@ fn encode_png(ctx: &PngEncoderContext) -> Result<Vec<u8>, BitmapError> {
     let mut encoder = png::Encoder::new(&mut output, width, height);
     encoder.set_color(ctx.color_type);
     encoder.set_depth(png::BitDepth::Eight);
+    // This PNG is delivered to a local paste target, so optimize latency.
+    encoder.set_compression(png::Compression::Fast);
 
     let mut writer = encoder.write_header()?;
     writer.write_image_data(&ctx.bitmap)?;
@@ -737,35 +729,33 @@ fn encode_png(ctx: &PngEncoderContext) -> Result<Vec<u8>, BitmapError> {
 /// Supports 24/32-bit `BI_RGB` and 32-bit `BI_BITFIELDS` with standard BGR masks.
 pub fn dib_to_png(input: &[u8]) -> Result<Vec<u8>, BitmapError> {
     let (header, _, bitmap) = decode_dib(input)?;
-    let png_ctx = bgra_to_top_down_rgba(&header, bitmap, false)?;
+    let png_ctx = bgra_to_top_down_rgba(&header, bitmap, None)?;
     encode_png(&png_ctx)
 }
 
 /// Converts `CF_DIBV5` to PNG.
 pub fn dibv5_to_png(input: &[u8]) -> Result<Vec<u8>, BitmapError> {
     let (header, _, bitmap) = decode_dibv5(input)?;
-    let png_ctx = bgra_to_top_down_rgba(&header.v1, bitmap, true)?;
+    let png_ctx = bgra_to_top_down_rgba(&header.v1, bitmap, Some(header.alpha_mask))?;
     encode_png(&png_ctx)
 }
 
-fn top_down_rgba_to_bottom_up_bgra(
-    info: png::OutputInfo,
-    src_bitmap: &[u8],
-) -> Result<(BitmapInfoHeader, Vec<u8>), BitmapError> {
-    let no_alpha = info.color_type != png::ColorType::Rgba;
+fn png_to_bitmap<H: Encode>(input: &[u8], header: impl FnOnce(BitmapInfoHeader) -> H) -> Result<Vec<u8>, BitmapError> {
+    let (info, pixels) = decode_png(input)?;
+    ensure(info.color_type == png::ColorType::Rgba).ok_or(BitmapError::InvalidSize)?;
     let width = u16::try_from(info.width).map_err(|_| BitmapError::WidthTooBig)?;
     let height = u16::try_from(info.height).map_err(|_| BitmapError::HeightTooBig)?;
 
     let stride = usize::from(width) * 4;
 
-    let src_rows = src_bitmap.chunks_exact(stride);
+    let src_rows = pixels.chunks_exact(stride);
 
     // As per invariants: stride * height <= width * 4 * height <= 10_000 * 4 * 10_000 <= u32::MAX.
     #[expect(clippy::arithmetic_side_effects)]
     let dst_len = stride * usize::from(height);
     let dst_len = u32::try_from(dst_len).map_err(|_| BitmapError::InvalidSize)?;
 
-    let header = BitmapInfoHeader {
+    let header = header(BitmapInfoHeader {
         width: i32::from(width),
         height: i32::from(height),
         bit_count: 32, // 4 samples * 8 bits
@@ -775,37 +765,23 @@ fn top_down_rgba_to_bottom_up_bgra(
         y_pels_per_meter: 0,
         clr_used: 0,
         clr_important: 0,
-    };
-
-    let dst_len = usize::try_from(dst_len).map_err(|_| BitmapError::InvalidSize)?;
-    let mut dst_bitmap = vec![0; dst_len];
-
-    // Reverse rows to draw the image from bottom to top.
-    let dst_rows = dst_bitmap.chunks_exact_mut(stride).rev();
-
-    let transform: fn((&mut [u8], &[u8])) = if no_alpha {
-        |(dst_pixel, src_pixel)| {
-            dst_pixel[0] = src_pixel[2];
-            dst_pixel[1] = src_pixel[1];
-            dst_pixel[2] = src_pixel[0];
-            dst_pixel[3] = 0xFF;
-        }
-    } else {
-        |(dst_pixel, src_pixel)| {
-            dst_pixel[0] = src_pixel[2];
-            dst_pixel[1] = src_pixel[1];
-            dst_pixel[2] = src_pixel[0];
-            dst_pixel[3] = src_pixel[3];
-        }
-    };
-
-    dst_rows.zip(src_rows).for_each(|(dst_row, src_row)| {
-        let dst_pixels = dst_row.chunks_exact_mut(4);
-        let src_pixels = src_row.chunks_exact(4);
-        dst_pixels.zip(src_pixels).for_each(transform);
     });
 
-    Ok((header, dst_bitmap))
+    let image_len = usize::try_from(dst_len).map_err(|_| BitmapError::InvalidSize)?;
+    ensure(pixels.len() == image_len).ok_or(BitmapError::InvalidSize)?;
+    let output_len = header.size().checked_add(image_len).ok_or(BitmapError::BufferTooBig)?;
+    ensure(output_len <= MAX_BUFFER_SIZE).ok_or(BitmapError::BufferTooBig)?;
+    let mut output = vec![0; output_len];
+    let (prefix, bitmap) = output.split_at_mut(header.size());
+    header
+        .encode(&mut WriteCursor::new(prefix))
+        .map_err(BitmapError::Encode)?;
+    // Write the bottom-up pixels directly after the header, without a
+    // second full-size intermediate BGRA allocation and copy.
+    for (dst, src) in bitmap.chunks_exact_mut(stride).rev().zip(src_rows) {
+        swap_red_blue(dst, src);
+    }
+    Ok(output)
 }
 
 fn decode_png(mut input: &[u8]) -> Result<(png::OutputInfo, Vec<u8>), BitmapError> {
@@ -814,7 +790,7 @@ fn decode_png(mut input: &[u8]) -> Result<(png::OutputInfo, Vec<u8>), BitmapErro
     // We need to produce 32-bit DIB, so we should expand the palette to 32-bit RGBA.
     //
     // `STRIP_16` normalizes 16-bit-per-channel samples to 8-bit; without it, a 16-bit source stays
-    // 16-bit, but `top_down_rgba_to_bottom_up_bgra` below always consumes four one-byte samples per
+    // 16-bit, but `png_to_bitmap` always consumes four one-byte samples per
     // pixel, silently misreading such a buffer.
     //
     // `EXPAND | ALPHA` guarantees an alpha channel and 8-bit samples for indexed and RGB inputs,
@@ -856,41 +832,13 @@ fn decode_png(mut input: &[u8]) -> Result<(png::OutputInfo, Vec<u8>), BitmapErro
 
 /// Converts PNG to `CF_DIB` format.
 pub fn png_to_cf_dib(input: &[u8]) -> Result<Vec<u8>, BitmapError> {
-    // FIXME(perf): it’s possible to allocate a single array and to directly write both the header and the actual bitmap inside.
-    // Currently, the code is performing three allocations: one inside `decode_png`, one inside `top_down_rgba_to_bottom_up_bgra`
-    // and one in the body of this function.
-
-    let (png_info, rgba_bytes) = decode_png(input)?;
-    let (header, bgra_bytes) = top_down_rgba_to_bottom_up_bgra(png_info, &rgba_bytes)?;
-
-    let output_len = header
-        .size()
-        .checked_add(bgra_bytes.len())
-        .ok_or(BitmapError::BufferTooBig)?;
-
-    ensure(output_len <= MAX_BUFFER_SIZE).ok_or(BitmapError::BufferTooBig)?;
-
-    let mut output = vec![0; output_len];
-    {
-        let mut dst = WriteCursor::new(&mut output);
-        header.encode(&mut dst).map_err(BitmapError::Encode)?;
-        dst.write_slice(&bgra_bytes);
-    }
-
-    Ok(output)
+    png_to_bitmap(input, core::convert::identity)
 }
 
 /// Converts PNG to `CF_DIBV5` format.
 pub fn png_to_cf_dibv5(input: &[u8]) -> Result<Vec<u8>, BitmapError> {
-    // FIXME(perf): it’s possible to allocate a single array and to directly write both the header and the actual bitmap inside.
-    // Currently, the code is performing three allocations: one inside `decode_png`, one inside `top_down_rgba_to_bottom_up_bgra`
-    // and one in the body of this function.
-
-    let (png_info, rgba_bytes) = decode_png(input)?;
-    let (header_v1, bgra_bytes) = top_down_rgba_to_bottom_up_bgra(png_info, &rgba_bytes)?;
-
-    let header = BitmapV5Header {
-        v1: header_v1,
+    png_to_bitmap(input, |v1| BitmapV5Header {
+        v1,
         // Windows sets these masks for 32-bit bitmaps even if BITFIELDS compression is not used.
         red_mask: 0x00FF0000,
         green_mask: 0x0000FF00,
@@ -904,23 +852,7 @@ pub fn png_to_cf_dibv5(input: &[u8]) -> Result<Vec<u8>, BitmapError> {
         intent: BitmapIntent::LCS_GM_IMAGES,
         profile_data: 0,
         profile_size: 0,
-    };
-
-    let output_len = header
-        .size()
-        .checked_add(bgra_bytes.len())
-        .ok_or(BitmapError::BufferTooBig)?;
-
-    ensure(output_len <= MAX_BUFFER_SIZE).ok_or(BitmapError::BufferTooBig)?;
-
-    let mut output = vec![0; output_len];
-    {
-        let mut dst = WriteCursor::new(&mut output);
-        header.encode(&mut dst).map_err(BitmapError::Encode)?;
-        dst.write_slice(&bgra_bytes);
-    }
-
-    Ok(output)
+    })
 }
 
 /// Use this when establishing invariants.

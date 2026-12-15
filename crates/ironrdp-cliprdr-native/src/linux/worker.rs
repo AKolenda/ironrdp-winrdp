@@ -19,6 +19,49 @@ pub const PASTE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_TRANSFER_BYTES: usize = 100 * 1024 * 1024;
 const MAX_WAITERS: usize = 16;
 
+// CF_UNICODETEXT is NUL-terminated UTF-16LE with CRLF line endings. Keep
+// malformed code units local to the affected character, and preserve any
+// existing CRLF pairs when an application already supplies Windows text.
+fn encode_text(data: &[u8]) -> Result<Vec<u8>, String> {
+    let text = String::from_utf8_lossy(data);
+    let mut out = Vec::with_capacity(text.len().saturating_mul(2).saturating_add(2).min(MAX_TRANSFER_BYTES));
+    let mut previous = 0;
+    for unit in text.encode_utf16().take_while(|&unit| unit != 0) {
+        if unit == u16::from(b'\n') && previous != u16::from(b'\r') {
+            out.extend_from_slice(&[b'\r', 0]);
+        }
+        if out.len() > MAX_TRANSFER_BYTES - 4 {
+            return Err("encoded clipboard text exceeds the size limit".into());
+        }
+        out.extend_from_slice(&unit.to_le_bytes());
+        previous = unit;
+    }
+    out.extend_from_slice(&[0, 0]);
+    Ok(out)
+}
+
+fn decode_text(data: &[u8]) -> Result<Vec<u8>, String> {
+    let units = data
+        .chunks(2)
+        .map(|unit| match unit {
+            [lo, hi] => u16::from_le_bytes([*lo, *hi]),
+            _ => 0xFFFD,
+        })
+        .take_while(|&unit| unit != 0);
+    let mut text = String::with_capacity(data.len() / 2);
+    for decoded in char::decode_utf16(units) {
+        let ch = decoded.unwrap_or(char::REPLACEMENT_CHARACTER);
+        if ch == '\n' && text.ends_with('\r') {
+            text.pop();
+        }
+        if text.len().saturating_add(ch.len_utf8()) > MAX_TRANSFER_BYTES {
+            return Err("decoded clipboard text exceeds the size limit".into());
+        }
+        text.push(ch);
+    }
+    Ok(text.into_bytes())
+}
+
 #[derive(Debug)]
 pub enum Command {
     AdvertiseLocal,
@@ -249,7 +292,7 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
     }
 
     fn remote_data(&mut self, data: Option<Vec<u8>>) {
-        let Some(pending) = self.pending.take() else {
+        let Some(mut pending) = self.pending.take() else {
             debug!("Discarding an unsolicited clipboard response");
             return;
         };
@@ -260,10 +303,7 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
         {
             let decoded = data.filter(|data| data.len() <= MAX_TRANSFER_BYTES).and_then(|data| {
                 let result = match pending.format {
-                    ClipboardFormatId::CF_UNICODETEXT => FormatDataResponse::new_data(data.as_slice())
-                        .to_unicode_string()
-                        .map(String::into_bytes)
-                        .map_err(|error| error.to_string()),
+                    ClipboardFormatId::CF_UNICODETEXT => decode_text(&data),
                     ClipboardFormatId::CF_DIB => bitmap::dib_to_png(&data).map_err(|error| error.to_string()),
                     ClipboardFormatId::CF_DIBV5 => bitmap::dibv5_to_png(&data).map_err(|error| error.to_string()),
                     _ => return None,
@@ -276,6 +316,23 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
                     }
                 }
             });
+            if decoded.is_none()
+                && pending.format == ClipboardFormatId::CF_DIBV5
+                && self
+                    .remote
+                    .iter()
+                    .any(|format| format.id() == ClipboardFormatId::CF_DIB)
+                && Instant::now() < pending.deadline
+            {
+                // This response completes the previous wire request. Keep
+                // its waiters and deadline, and prefer DIB until the next copy.
+                self.remote.retain(|format| format.id() != ClipboardFormatId::CF_DIBV5);
+                pending.format = ClipboardFormatId::CF_DIB;
+                self.pending = Some(pending);
+                self.proxy
+                    .send_clipboard_message(ClipboardMessage::SendInitiatePaste(ClipboardFormatId::CF_DIB));
+                return;
+            }
             if let Some(data) = &decoded {
                 self.loops
                     .record_content(data, ClipboardSource::Remote, crate::native_now_ms());
@@ -320,14 +377,7 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
             self.loops
                 .record_content(&data, ClipboardSource::Local, crate::native_now_ms());
             match format {
-                ClipboardFormatId::CF_UNICODETEXT => {
-                    let text = core::str::from_utf8(&data).map_err(|error| error.to_string())?;
-                    let units = text.encode_utf16().count().saturating_add(1);
-                    if MAX_TRANSFER_BYTES / 2 < units {
-                        return Err("encoded clipboard text exceeds the size limit".into());
-                    }
-                    Ok(FormatDataResponse::new_unicode_string(text).into_data().into_owned())
-                }
+                ClipboardFormatId::CF_UNICODETEXT => encode_text(&data),
                 ClipboardFormatId::CF_DIB => bitmap::png_to_cf_dib(&data).map_err(|error| error.to_string()),
                 ClipboardFormatId::CF_DIBV5 => bitmap::png_to_cf_dibv5(&data).map_err(|error| error.to_string()),
                 _ => Err("unsupported clipboard format".into()),

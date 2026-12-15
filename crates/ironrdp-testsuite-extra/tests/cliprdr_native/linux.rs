@@ -575,3 +575,61 @@ fn x11_bounds_requests_before_queuing_clipboard_data() {
         reader.join().unwrap();
     }
 }
+
+// oracle: CF_UNICODETEXT uses CRLF and terminates at the first NUL. A
+// clipboard already containing CRLF must not gain a second carriage return.
+#[test]
+fn multiline_text_keeps_blank_lines_and_non_bmp_characters_in_both_directions() {
+    let (mut worker, os, recorder) = worker();
+    os.lock()
+        .unwrap()
+        .data
+        .insert(TEXT.into(), "a\n\n🧪\r\nb\0hidden".as_bytes().to_vec());
+    worker.handle(Command::RenderLocal(ClipboardFormatId::CF_UNICODETEXT));
+    assert!(
+        matches!(recorder.take().as_slice(), [ClipboardMessage::SendFormatData(response)] if response.to_unicode_string().unwrap() == "a\r\n\r\n🧪\r\nb")
+    );
+    remote(&mut worker, &[ClipboardFormatId::CF_UNICODETEXT]);
+    let result = paste(&mut worker, &os, TEXT);
+    text_response(&mut worker, "a\r\n\r\n🧪\r\nb\0hidden");
+    assert_eq!(result.recv().unwrap().unwrap(), "a\n\n🧪\nb".as_bytes());
+}
+
+// oracle: a malformed character is a replacement character, not a failed paste.
+#[test]
+fn invalid_utf_does_not_discard_the_rest_of_the_selection() {
+    let (mut worker, os, recorder) = worker();
+    os.lock().unwrap().data.insert(TEXT.into(), vec![b'a', 0xff, b'b']);
+    worker.handle(Command::RenderLocal(ClipboardFormatId::CF_UNICODETEXT));
+    assert!(
+        matches!(recorder.take().as_slice(), [ClipboardMessage::SendFormatData(response)] if response.to_unicode_string().unwrap() == "a\u{FFFD}b")
+    );
+    remote(&mut worker, &[ClipboardFormatId::CF_UNICODETEXT]);
+    let result = paste(&mut worker, &os, TEXT);
+    worker.handle(Command::RemoteData(Some(vec![b'a', 0, 0, 0xd8, b'b', 0, 0, 0])));
+    assert_eq!(result.recv().unwrap().unwrap(), "a\u{FFFD}b".as_bytes());
+}
+
+// oracle: CLIPRDR permits one outstanding format request. Only after
+// receiving the DIBV5 response may the worker issue the legacy DIB request.
+#[test]
+fn failed_dibv5_falls_back_once_for_all_waiters_and_caches_the_result() {
+    let (mut worker, os, recorder) = worker();
+    remote(&mut worker, &[ClipboardFormatId::CF_DIBV5, ClipboardFormatId::CF_DIB]);
+    let first = paste(&mut worker, &os, PNG);
+    let second = paste(&mut worker, &os, PNG);
+    assert!(matches!(
+        recorder.take().as_slice(),
+        [ClipboardMessage::SendInitiatePaste(ClipboardFormatId::CF_DIBV5)]
+    ));
+    worker.handle(Command::RemoteData(Some(vec![0; 32])));
+    assert!(matches!(
+        recorder.take().as_slice(),
+        [ClipboardMessage::SendInitiatePaste(ClipboardFormatId::CF_DIB)]
+    ));
+    worker.handle(Command::RemoteData(Some(bitmap::png_to_cf_dib(&png()).unwrap())));
+    let expected = first.recv().unwrap().unwrap();
+    assert_eq!(second.recv().unwrap().unwrap(), expected);
+    assert_eq!(paste(&mut worker, &os, PNG).recv().unwrap().unwrap(), expected);
+    assert!(recorder.take().is_empty());
+}
