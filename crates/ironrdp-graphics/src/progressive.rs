@@ -743,7 +743,7 @@ fn band_zero_count(sign: &[i8], band: &BandInfo) -> usize {
     clippy::cast_sign_loss,
     reason = "value is clamped to 0..255 before cast"
 )]
-fn clamp_u8(value: i64) -> u8 {
+fn clamp_u8(value: i32) -> u8 {
     value.clamp(0, 255) as u8
 }
 
@@ -754,21 +754,21 @@ fn clamp_u8(value: i64) -> u8 {
 ///
 /// [MS-RDPRFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/62495a4a-a495-46ea-b459-5cde04c44549
 ///
-/// The samples come off the wire and can reach the full i16 range, where
-/// the fixed-point products overflow i32. Widening keeps the arithmetic
-/// exact for every input a tile can hold, and `clamp_u8` still bounds the
-/// result.
+/// Split off a whole chroma sample from each coefficient that could
+/// overflow an i32. The largest remaining product is 50594 * 32768 and
+/// the two green terms together are at most (22554 + 18734) * 32768.
+/// Arithmetic right shifts round down, so shifting the residual by 16
+/// before adding whole samples preserves the original 20-bit rounding,
+/// including negative inputs. No input needs clipping.
 fn ycbcr_to_rgb(y: i16, cb: i16, cr: i16) -> [u8; 3] {
-    let shift = 16 + u32::from(SAMPLE_FRACTION_BITS);
-    let half = 1i64 << (shift - 1);
-
-    let y = (i64::from(y) + (128 << SAMPLE_FRACTION_BITS)) << 16;
-    let cb = i64::from(cb);
-    let cr = i64::from(cr);
-
-    let r = (y + cr * 91881 + half) >> shift;
-    let g = (y - cb * 22554 - cr * 46802 + half) >> shift;
-    let b = (y + cb * 116130 + half) >> shift;
+    let half = 1 << (SAMPLE_FRACTION_BITS - 1);
+    let y = i32::from(y) + (128 << SAMPLE_FRACTION_BITS) + half;
+    let cb = i32::from(cb);
+    let cr = i32::from(cr);
+    let unit = 1 << 16;
+    let r = (y + cr + ((cr * (91881 - unit)) >> 16)) >> SAMPLE_FRACTION_BITS;
+    let g = (y - cr + ((cr * (unit - 46802) - cb * 22554) >> 16)) >> SAMPLE_FRACTION_BITS;
+    let b = (y + cb + ((cb * (116130 - unit)) >> 16)) >> SAMPLE_FRACTION_BITS;
 
     [clamp_u8(r), clamp_u8(g), clamp_u8(b)]
 }
@@ -1130,13 +1130,10 @@ impl TileState {
         }
 
         // YCbCr to RGBA conversion.
-        for i in 0..64 * 64 {
+        let rgba = pixels[..COEFFICIENTS_PER_COMPONENT * 4].chunks_exact_mut(4);
+        for (i, pixel) in rgba.enumerate() {
             let [r, g, b] = ycbcr_to_rgb(y_buf[i], cb_buf[i], cr_buf[i]);
-            let off = i * 4;
-            pixels[off] = r;
-            pixels[off + 1] = g;
-            pixels[off + 2] = b;
-            pixels[off + 3] = 0xFF;
+            pixel.copy_from_slice(&[r, g, b, 0xFF]);
         }
     }
 }
@@ -2765,6 +2762,33 @@ mod tests {
                 assert!(difference.abs() <= 2, "expected {expected:?}, got {:?}", &actual[..3]);
             }
             assert_eq!(actual[3], 0xFF);
+        }
+    }
+
+    #[test]
+    fn split_coefficients_match_wide_conversion_for_all_sample_levels() {
+        // oracle: the previous 64-bit implementation of MS-RDPRFX 3.1.8.2.5
+        // evaluated at the original precision, with one final rounding step.
+        let wide = |y: i16, cb: i16, cr: i16| {
+            let y = (i64::from(y) + 2048) << 16;
+            let cb = i64::from(cb);
+            let cr = i64::from(cr);
+            [y + cr * 91881, y - cb * 22554 - cr * 46802, y + cb * 116130]
+                .map(|v| u8::try_from(((v + (1 << 19)) >> 20).clamp(0, 255)).unwrap())
+        };
+        for v in i16::MIN..=i16::MAX {
+            for (y, cb, cr) in [
+                (v, 0, 0),
+                (0, v, 0),
+                (0, 0, v),
+                (v, v, v),
+                (v, i16::MIN, i16::MAX),
+                (v, i16::MAX, i16::MIN),
+                (v, v.rotate_left(9), v.rotate_right(3)),
+                (v, 0, 14300),
+            ] {
+                assert_eq!(ycbcr_to_rgb(y, cb, cr), wide(y, cb, cr), "y={y} cb={cb} cr={cr}");
+            }
         }
     }
 
