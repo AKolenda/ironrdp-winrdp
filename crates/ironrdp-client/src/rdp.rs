@@ -2878,6 +2878,52 @@ impl ironrdp_dvc::DvcChannelListener for DvcPipeProxyListener {
     }
 }
 
+/// A native session with a software compositor but no H.264 decoder can
+/// negotiate newer EGFX versions by explicitly declining AVC. Version 10.1
+/// has no such flag. Keep 8.1 and 8.0 available to older servers.
+struct NonAvcGraphics;
+
+impl GraphicsPipelineHandler for NonAvcGraphics {
+    fn capabilities(&self) -> Vec<ironrdp_egfx::pdu::CapabilitySet> {
+        use ironrdp_egfx::pdu::{
+            CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags,
+            CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet,
+        };
+
+        // The compositor grows its bitmap cache on demand up to the negotiated
+        // limit. No SMALL_CACHE request is needed on these clients.
+        vec![
+            CapabilitySet::V10_7 {
+                flags: CapabilitiesV107Flags::AVC_DISABLED,
+            },
+            CapabilitySet::V10_6 {
+                flags: CapabilitiesV104Flags::AVC_DISABLED,
+            },
+            CapabilitySet::V10_5 {
+                flags: CapabilitiesV104Flags::AVC_DISABLED,
+            },
+            CapabilitySet::V10_4 {
+                flags: CapabilitiesV104Flags::AVC_DISABLED,
+            },
+            CapabilitySet::V10_3 {
+                flags: CapabilitiesV103Flags::AVC_DISABLED,
+            },
+            CapabilitySet::V10_2 {
+                flags: CapabilitiesV10Flags::AVC_DISABLED,
+            },
+            CapabilitySet::V10 {
+                flags: CapabilitiesV10Flags::AVC_DISABLED,
+            },
+            CapabilitySet::V8_1 {
+                flags: CapabilitiesV81Flags::empty(),
+            },
+            CapabilitySet::V8 {
+                flags: CapabilitiesV8Flags::empty(),
+            },
+        ]
+    }
+}
+
 /// Build a fully wired [`ironrdp_connector::ClientConnector`] with all feature-gated channels attached.
 ///
 /// This helper is used by all transport paths.
@@ -2952,7 +2998,12 @@ fn build_connector(
             RdpInputProtocolVersion::V300,
         ))
         .with_dynamic_channel({
-            let mut egfx = GraphicsPipelineClient::new(Box::new(EgfxHandler), h264_decoder);
+            let handler: Box<dyn GraphicsPipelineHandler> = if h264_decoder.is_some() {
+                Box::new(EgfxHandler)
+            } else {
+                Box::new(NonAvcGraphics)
+            };
+            let mut egfx = GraphicsPipelineClient::new(handler, h264_decoder);
             if let Some(decoders) = h264_decoders.cloned() {
                 egfx = egfx.with_h264_decoder_factory(Box::new(move || decoders.create()));
             }
@@ -7851,6 +7902,29 @@ mod tests {
             .with_rdpdr(true)
             .build()
             .expect("test configuration should build")
+    }
+
+    // oracle: MS-RDPEGFX 2.2.3 capability flags and the client's own
+    // no-decoder filter. Check the actual bytes that survived the filter.
+    #[test]
+    fn no_avc_client_offers_modern_graphics_and_legacy_fallbacks() {
+        use ironrdp_dvc::DvcProcessor as _;
+        use ironrdp_egfx::pdu::{CapabilitiesV107Flags, CapabilitySet, CapabilityVersion, GfxPdu};
+
+        let mut graphics = GraphicsPipelineClient::new(Box::new(NonAvcGraphics), None);
+        let messages = graphics.start(1).unwrap();
+        let bytes = ironrdp_core::encode_vec(messages[0].as_ref()).unwrap();
+        let GfxPdu::CapabilitiesAdvertise(offer) = ironrdp_core::decode::<GfxPdu>(&bytes).unwrap() else {
+            panic!("expected an EGFX capabilities advertisement");
+        };
+        let versions = offer.0.iter().map(|cap| cap.version).collect::<Vec<_>>();
+        assert_eq!(versions.len(), 9);
+        assert_eq!(versions.last(), Some(&CapabilityVersion::V8));
+        assert!(versions.contains(&CapabilityVersion::V8_1));
+        assert!(!versions.contains(&CapabilityVersion::V10_1));
+        assert!(
+            matches!(offer.0[0].parsed().unwrap(), Some(CapabilitySet::V10_7 {flags}) if flags == CapabilitiesV107Flags::AVC_DISABLED)
+        );
     }
 
     // oracle: 30 frames before the reset and four afterwards, even if
