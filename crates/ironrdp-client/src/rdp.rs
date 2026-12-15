@@ -6533,12 +6533,21 @@ async fn active_session(
                     let height = NonZeroU16::new(image.height())
                         .ok_or_else(|| ironrdp_session::general_err!("height is zero"))?;
                     if let Some(framebuffer) = framebuffer {
-                        // Only the host's first look at a pending area needs an event; later
-                        // updates merge into that area.
+                        // Every region refers to this iteration's final image. Apply
+                        // the exact list once, even when there are multiple outputs.
+                        let regions = if desktop_damage_regions.is_empty() {
+                            core::slice::from_ref(&region)
+                        } else if desktop_damage_delivered {
+                            continue;
+                        } else {
+                            desktop_damage_delivered = true;
+                            &desktop_damage_regions
+                        };
                         let converting = Instant::now();
-                        let changed = framebuffer
-                            .lock()
-                            .update(image.data(), image.width(), image.height(), &region);
+                        let changed =
+                            framebuffer
+                                .lock()
+                                .update_regions(image.data(), image.width(), image.height(), regions);
                         perf.account_conversion(converting.elapsed());
                         if changed
                             && !send_active_output_event(
