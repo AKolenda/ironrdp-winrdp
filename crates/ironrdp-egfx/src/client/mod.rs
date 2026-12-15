@@ -64,7 +64,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use ironrdp_core::{Decode as _, MonotonicInstant, ReadCursor, impl_as_any};
 use ironrdp_dvc::{DvcClientProcessor, DvcMessage, DvcProcessor};
 use ironrdp_graphics::clearcodec::ClearCodecDecoder;
-use ironrdp_graphics::progressive::{ProgressiveDecoder, TILE_BYTES_PER_PIXEL, TILE_DIM};
+use ironrdp_graphics::progressive::{DecodedTile, ProgressiveDecoder, SurfaceTiles, TILE_BYTES_PER_PIXEL, TILE_DIM};
 use ironrdp_graphics::rdp6::BitmapStreamDecoder;
 use ironrdp_graphics::rectangle_processing::Region;
 use ironrdp_graphics::rfx::{self, MessageDecoder as RfxMessageDecoder, TileDecoder as RfxTileDecoder};
@@ -500,6 +500,7 @@ pub struct GraphicsPipelineClient {
     clearcodec_decoder: Option<ClearCodecDecoder>,
     planar_decoder: BitmapStreamDecoder,
     progressive_decoder: ProgressiveDecoder,
+    progressive_renderer: fn(&SurfaceTiles, &mut [DecodedTile]),
     rfx_decoder: RfxMessageDecoder,
     rfx_tiles: RfxTileDecoder,
     /// Lifetime decode failures, used to throttle diagnostics.
@@ -560,6 +561,7 @@ impl GraphicsPipelineClient {
             clearcodec_decoder: None,
             planar_decoder: BitmapStreamDecoder::default(),
             progressive_decoder: ProgressiveDecoder::new(),
+            progressive_renderer: SurfaceTiles::reconstruct_tiles,
             rfx_decoder: RfxMessageDecoder::new(),
             rfx_tiles: RfxTileDecoder::new(),
             dropped_updates: 0,
@@ -620,6 +622,15 @@ impl GraphicsPipelineClient {
     #[must_use]
     pub fn with_h264_decoder_factory(mut self, factory: DecoderFactory) -> Self {
         self.h264_decoder_factory = Some(factory);
+        self
+    }
+
+    /// Override how visible Progressive tiles are rendered, for example to use
+    /// a worker pool. The renderer must reconstruct the complete slice before
+    /// returning, as in [`ProgressiveDecoder::decode_bitmap_with_renderer`].
+    #[must_use]
+    pub fn with_progressive_renderer(mut self, render: fn(&SurfaceTiles, &mut [DecodedTile])) -> Self {
+        self.progressive_renderer = render;
         self
     }
 
@@ -1526,12 +1537,13 @@ impl GraphicsPipelineClient {
             return Ok(());
         }
 
-        let tiles = match self.progressive_decoder.decode_bitmap(
+        let tiles = match self.progressive_decoder.decode_bitmap_with_renderer(
             pdu.surface_id,
             pdu.codec_context_id,
             surface_width,
             surface_height,
             &pdu.bitmap_data,
+            self.progressive_renderer,
         ) {
             Ok(tiles) => tiles,
             Err(error) => {

@@ -1123,10 +1123,9 @@ impl TileState {
             // keeps the two worst tiles it found.
             // UNTESTED: apart from those two tiles and the sample tile, no test covers it, so check it again before
             // carrying more fractional bits or quantizing this path harder.
-            let mut dwt_temp = [0i16; COEFFICIENTS_PER_COMPONENT];
-            crate::dwt::decode(&mut y_buf, &mut dwt_temp);
-            crate::dwt::decode(&mut cb_buf, &mut dwt_temp);
-            crate::dwt::decode(&mut cr_buf, &mut dwt_temp);
+            crate::dwt::decode(&mut y_buf, &mut temp);
+            crate::dwt::decode(&mut cb_buf, &mut temp);
+            crate::dwt::decode(&mut cr_buf, &mut temp);
         }
 
         // YCbCr to RGBA conversion.
@@ -1213,6 +1212,19 @@ impl SurfaceTiles {
     pub fn get(&self, x_idx: u16, y_idx: u16) -> Option<&TileState> {
         let idx = self.tile_index(x_idx, y_idx)?;
         self.tiles[idx].as_deref()
+    }
+
+    /// Reconstruct the pixels of the requested tiles in this surface.
+    ///
+    /// Each tile reads only its final coefficients for this REGION. Independent
+    /// slices of the same REGION can be reconstructed concurrently.
+    pub fn reconstruct_tiles(&self, tiles: &mut [DecodedTile]) {
+        for tile in tiles {
+            if let Some(state) = self.get(tile.x_idx, tile.y_idx) {
+                tile.pixels.resize(COEFFICIENTS_PER_COMPONENT * TILE_BYTES_PER_PIXEL, 0);
+                state.reconstruct_to_rgba(&mut tile.pixels);
+            }
+        }
     }
 
     /// Reset all tiles (e.g., on context reset or surface resize).
@@ -1421,10 +1433,34 @@ impl ProgressiveDecoder {
     pub fn decode_bitmap(
         &mut self,
         surface_id: u16,
+        codec_context_id: u32,
+        surface_width: u16,
+        surface_height: u16,
+        bitmap_data: &[u8],
+    ) -> Result<Vec<DecodedTile>, ProgressiveDecodeError> {
+        self.decode_bitmap_with_renderer(
+            surface_id,
+            codec_context_id,
+            surface_width,
+            surface_height,
+            bitmap_data,
+            SurfaceTiles::reconstruct_tiles,
+        )
+    }
+
+    /// As [`Self::decode_bitmap`], with a caller-provided renderer for each visible REGION.
+    ///
+    /// The renderer must call [`SurfaceTiles::reconstruct_tiles`] on all of the
+    /// supplied tiles before returning. The decoder owns all state changes and
+    /// processes them in wire order, including changes outside the clipping region.
+    pub fn decode_bitmap_with_renderer(
+        &mut self,
+        surface_id: u16,
         _codec_context_id: u32,
         surface_width: u16,
         surface_height: u16,
         bitmap_data: &[u8],
+        mut render: impl FnMut(&SurfaceTiles, &mut [DecodedTile]),
     ) -> Result<Vec<DecodedTile>, ProgressiveDecodeError> {
         use ironrdp_pdu::codecs::rfx::progressive::{ProgressiveBlock, decode_progressive_stream};
 
@@ -1483,9 +1519,8 @@ impl ProgressiveDecoder {
             // Each REGION names its own DWT variant (MS-RDPEGFX 2.2.4.2.1.5).
             let use_reduce_extrapolate = region.uses_reduce_extrapolate();
 
-            let mut region_tiles = BTreeMap::new();
             for tile_block in &region.tiles {
-                let tiles = decode_tile_block(
+                if let Some(key) = decode_tile_block(
                     surface_id,
                     surface,
                     references,
@@ -1493,11 +1528,8 @@ impl ProgressiveDecoder {
                     &region.quant_vals,
                     &region.quant_prog_vals,
                     use_reduce_extrapolate,
-                )?;
-                for tile in tiles {
-                    let key = (tile.x_idx, tile.y_idx);
+                )? {
                     frame_tiles.insert(key);
-                    region_tiles.insert(key, tile);
                 }
             }
 
@@ -1527,6 +1559,7 @@ impl ProgressiveDecoder {
             // rather than only the newly decoded tiles.
             charge_region_clipping_work(&mut region_clipping_work, clipping_region.rectangles.len())?;
             let clipping_runs = RectangleRuns::new(&clipping_region.rectangles);
+            let region_start = decoded_tiles.len();
             for &(x_idx, y_idx) in frame_tiles.iter() {
                 let left = x_idx.saturating_mul(TILE_DIM);
                 let top = y_idx.saturating_mul(TILE_DIM);
@@ -1559,23 +1592,20 @@ impl ProgressiveDecoder {
                     continue;
                 }
 
-                let mut tile = if let Some(tile) = region_tiles.remove(&(x_idx, y_idx)) {
-                    tile
-                } else {
-                    let Some(tile_state) = surface.get(x_idx, y_idx) else {
-                        continue;
-                    };
-                    let mut pixels = vec![0u8; usize::from(TILE_DIM) * usize::from(TILE_DIM) * TILE_BYTES_PER_PIXEL];
-                    tile_state.reconstruct_to_rgba(&mut pixels);
-                    DecodedTile {
+                if surface.get(x_idx, y_idx).is_some() {
+                    decoded_tiles.push(DecodedTile {
                         x_idx,
                         y_idx,
-                        pixels,
-                        update_rectangles: Vec::new(),
-                    }
-                };
-                tile.update_rectangles = update_rectangles;
-                decoded_tiles.push(tile);
+                        // Allocate and release the output on the decoder thread.
+                        pixels: vec![0; COEFFICIENTS_PER_COMPONENT * TILE_BYTES_PER_PIXEL],
+                        update_rectangles,
+                    });
+                }
+            }
+            // Later REGIONs can refine the same tile, so materialize this
+            // snapshot now. A clipped or superseded pass needs no inverse DWT.
+            if decoded_tiles.len() != region_start {
+                render(surface, &mut decoded_tiles[region_start..]);
             }
         }
 
@@ -1654,7 +1684,7 @@ fn decode_tile_block(
     quant_vals: &[ComponentCodecQuant],
     prog_quant_vals: &[ProgressiveCodecQuant],
     use_reduce_extrapolate: bool,
-) -> Result<Vec<DecodedTile>, ProgressiveDecodeError> {
+) -> Result<Option<(u16, u16)>, ProgressiveDecodeError> {
     use ironrdp_pdu::codecs::rfx::progressive::ProgressiveTile;
 
     match tile_block {
@@ -1707,15 +1737,7 @@ fn decode_tile_block(
             )?;
             references.insert(reference_key, tile_state.coefficients);
 
-            let mut pixels = vec![0u8; usize::from(TILE_DIM) * usize::from(TILE_DIM) * TILE_BYTES_PER_PIXEL];
-            tile_state.reconstruct_to_rgba(&mut pixels);
-
-            Ok(vec![DecodedTile {
-                x_idx,
-                y_idx,
-                pixels,
-                update_rectangles: Vec::new(),
-            }])
+            Ok(Some((x_idx, y_idx)))
         }
 
         ProgressiveTile::First(tile) => {
@@ -1766,15 +1788,7 @@ fn decode_tile_block(
             )?;
             references.insert(reference_key, tile_state.coefficients);
 
-            let mut pixels = vec![0u8; usize::from(TILE_DIM) * usize::from(TILE_DIM) * TILE_BYTES_PER_PIXEL];
-            tile_state.reconstruct_to_rgba(&mut pixels);
-
-            Ok(vec![DecodedTile {
-                x_idx,
-                y_idx,
-                pixels,
-                update_rectangles: Vec::new(),
-            }])
+            Ok(Some((x_idx, y_idx)))
         }
 
         ProgressiveTile::Upgrade(tile) => {
@@ -1787,7 +1801,7 @@ fn decode_tile_block(
 
             // If this tile hasn't had a first pass, skip the upgrade
             if tile_state.pass == 0 {
-                return Ok(Vec::new());
+                return Ok(None);
             }
 
             let pq = progressive_quant_for(tile.quality, prog_quant_vals)?;
@@ -1800,15 +1814,7 @@ fn decode_tile_block(
             )?;
             references.insert((surface_id, x_idx, y_idx), tile_state.coefficients);
 
-            let mut pixels = vec![0u8; usize::from(TILE_DIM) * usize::from(TILE_DIM) * TILE_BYTES_PER_PIXEL];
-            tile_state.reconstruct_to_rgba(&mut pixels);
-
-            Ok(vec![DecodedTile {
-                x_idx,
-                y_idx,
-                pixels,
-                update_rectangles: Vec::new(),
-            }])
+            Ok(Some((x_idx, y_idx)))
         }
     }
 }
@@ -3438,6 +3444,46 @@ mod tests {
                 tail_data: &[],
             }),
         )
+    }
+
+    // oracle: MS-RDPEGFX 2.2.4.2.1.5, clipping affects the output, but a
+    // later REGION in this frame may still display an earlier tile's state.
+    #[test]
+    fn clipped_tiles_are_reconstructed_only_when_a_later_region_needs_them() {
+        use ironrdp_pdu::codecs::rfx::progressive::{
+            ProgressiveBlock, decode_progressive_stream, encode_progressive_stream,
+        };
+
+        let original = simple_tile_stream(0, [41, -3, 8], true);
+        let expected = ProgressiveDecoder::new()
+            .decode_bitmap(1, 0, 128, 64, &original)
+            .unwrap();
+        let mut blocks = decode_progressive_stream(&original).unwrap();
+        for block in &mut blocks {
+            if let ProgressiveBlock::Region(region) = block {
+                region.rects[0].x = 64;
+            }
+        }
+        let clipped = encode_progressive_stream(&blocks).unwrap();
+        for block in &mut blocks {
+            if let ProgressiveBlock::Region(region) = block {
+                region.rects[0].x = 0;
+                region.tiles.clear();
+            }
+        }
+        let reveal = encode_progressive_stream(&blocks).unwrap();
+        let mut decoder = ProgressiveDecoder::new();
+        decoder.begin_frame();
+        let hidden = decoder
+            .decode_bitmap_with_renderer(1, 0, 128, 64, &clipped, |_, _| {
+                panic!("no visible tiles");
+            })
+            .unwrap();
+        assert!(hidden.is_empty());
+        let shown = decoder.decode_bitmap(1, 1, 128, 64, &reveal).unwrap();
+        decoder.end_frame();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].pixels, expected[0].pixels);
     }
 
     fn first_tile_stream(

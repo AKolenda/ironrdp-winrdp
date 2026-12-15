@@ -3004,6 +3004,10 @@ fn build_connector(
                 Box::new(NonAvcGraphics)
             };
             let mut egfx = GraphicsPipelineClient::new(handler, h264_decoder);
+            #[cfg(feature = "parallel-graphics")]
+            {
+                egfx = egfx.with_progressive_renderer(crate::progressive::render);
+            }
             if let Some(decoders) = h264_decoders.cloned() {
                 egfx = egfx.with_h264_decoder_factory(Box::new(move || decoders.create()));
             }
@@ -7913,7 +7917,7 @@ mod tests {
 
         let mut graphics = GraphicsPipelineClient::new(Box::new(NonAvcGraphics), None);
         let messages = graphics.start(1).unwrap();
-        let bytes = ironrdp_core::encode_vec(messages[0].as_ref()).unwrap();
+        let bytes = encode_vec(messages[0].as_ref()).unwrap();
         let GfxPdu::CapabilitiesAdvertise(offer) = ironrdp_core::decode::<GfxPdu>(&bytes).unwrap() else {
             panic!("expected an EGFX capabilities advertisement");
         };

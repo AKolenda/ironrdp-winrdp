@@ -118,7 +118,11 @@ rail-dvc = ["ironrdp-rail/dvc"]
 # WSLg's shared-memory RemoteApp windows (graphics redirection); Windows only.
 wslg = ["dep:ironrdp-gfxredir", "windows/Win32_System_Memory"]
 
+# Parallel reconstruction of large Progressive graphics updates.
+parallel-graphics = ["dep:rayon-core"]
+
 all = [
+    "parallel-graphics",
     "wslg",
     "rail-dvc",
     "sound",
@@ -198,6 +202,7 @@ ironrdp-rdpeusb-native = { path = "../ironrdp-rdpeusb-native", version = "0.1", 
 tracing = { version = "0.1", features = ["log"] }
 
 # Async, futures
+rayon-core = { version = "1.13", optional = true }
 tokio = { version = "1", features = ["macros", "net", "io-util", "sync", "rt", "time"] }
 tokio-tungstenite = "0.29"
 futures-util = { version = "0.3", features = ["sink"] }

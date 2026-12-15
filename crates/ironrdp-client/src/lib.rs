@@ -38,6 +38,8 @@ use rstest as _;
 pub mod output_channel;
 #[cfg(feature = "pnp")]
 pub mod pnp;
+#[cfg(feature = "parallel-graphics")]
+mod progressive;
 pub use ironrdp_rail::client as rail;
 #[cfg(feature = "rail-dvc")]
 mod rail_dvc;
