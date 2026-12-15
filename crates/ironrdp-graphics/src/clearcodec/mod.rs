@@ -19,6 +19,8 @@ use ironrdp_pdu::codecs::clearcodec::{
     decode_bands_layer, decode_subcodec_layer, encode_residual_layer, visit_residual_layer,
 };
 
+const BGR_BYTES: usize = 3;
+
 /// ClearCodec decoder maintaining persistent cache state across frames.
 pub struct ClearCodecDecoder {
     vbar_cache: VBarCache,
@@ -41,9 +43,9 @@ impl ClearCodecDecoder {
     ///
     /// **Alpha contract:** ClearCodec is lossless on the three color channels
     /// (B, G, R) per MS-RDPEGFX 2.2.4.1. The wire format does not transmit
-    /// alpha; this decoder fills the alpha byte of every output pixel with
-    /// `0xFF` unconditionally. Callers that need to preserve alpha across the
-    /// network must transport it separately.
+    /// alpha. Every painted pixel is opaque. Pixels untouched by all layers
+    /// remain zero-initialized. Callers that need to preserve alpha across
+    /// the network must transport it separately.
     pub fn decode(&mut self, data: &[u8], width: u16, height: u16) -> DecodeResult<Vec<u8>> {
         let mut src = ReadCursor::new(data);
         let stream = ClearCodecBitmapStream::decode(&mut src)?;
@@ -174,7 +176,7 @@ impl ClearCodecDecoder {
                 // Cache cursors track the wire sequence, including clipped columns.
                 let column = self.resolve_vbar(vbar, band_height, background)?;
                 let x = usize::from(band.x_start) + col_offset;
-                if x >= w || rows == 0 {
+                if w <= x || rows == 0 {
                     continue;
                 }
 
@@ -183,7 +185,7 @@ impl ClearCodecDecoder {
                     .iter_mut()
                     .step_by(w)
                     .take(rows)
-                    .zip(column.chunks_exact(3))
+                    .zip(column.chunks_exact(BGR_BYTES))
                 {
                     *dst = [bgr[0], bgr[1], bgr[2], 0xFF];
                 }
@@ -205,8 +207,8 @@ impl ClearCodecDecoder {
         let (index, y_on) = match vbar {
             VBar::CacheHit { index } => {
                 // Match FreeRDP's zero-filled column for an empty full cache slot.
-                const { assert!(MAX_BAND_HEIGHT == 52) }
-                const BLACK: &[u8] = &[0; 52 * 3];
+                #[expect(clippy::as_conversions, reason = "u16 fits in usize and From is not const")]
+                const BLACK: &[u8] = &[0; MAX_BAND_HEIGHT as usize * BGR_BYTES];
                 return Ok(self.vbar_cache.full_column(*index, band_height).unwrap_or(BLACK));
             }
             VBar::ShortCacheHit { index, y_on } => (*index, *y_on),
@@ -220,7 +222,7 @@ impl ClearCodecDecoder {
         // An empty short slot is a background-only column. The reference
         // supplies a fresh yOn, independent of the position used on insertion.
         let len = self.vbar_cache.get_short_vbar(index).map_or(0, |bar| bar.pixel_count);
-        if u16::from(y_on) + u16::from(len) > band_height {
+        if band_height < u16::from(y_on) + u16::from(len) {
             return Err(invalid_field_err!(
                 "shortVBarYOn",
                 "y_on + pixel_count exceeds band height"
