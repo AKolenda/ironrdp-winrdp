@@ -15,8 +15,8 @@ const GLYPH_CACHE_WRAP: u16 = 4_000;
 
 use ironrdp_core::{DecodeResult, ReadCursor, invalid_field_err};
 use ironrdp_pdu::codecs::clearcodec::{
-    ClearCodecBitmapStream, CompositePayload, FLAG_GLYPH_INDEX, RgbRunSegment, SubcodecId, VBar, decode_bands_layer,
-    decode_residual_layer, decode_subcodec_layer, encode_residual_layer,
+    ClearCodecBitmapStream, CompositePayload, FLAG_GLYPH_INDEX, MAX_BAND_HEIGHT, RgbRunSegment, SubcodecId, VBar,
+    decode_bands_layer, decode_subcodec_layer, encode_residual_layer, visit_residual_layer,
 };
 
 /// ClearCodec decoder maintaining persistent cache state across frames.
@@ -149,66 +149,43 @@ impl ClearCodecDecoder {
         composite: &CompositePayload<'_>,
         output: &mut [u8],
         width: u16,
-        _height: u16,
+        height: u16,
     ) -> DecodeResult<()> {
         let w = usize::from(width);
 
-        // Layer 1: Residual (BGR RLE) - fills the entire output.
-        // Cap pixel writes to the output buffer size to prevent CPU-spin DoS
-        // from adversarial run_length values (FreeRDP CVE GHSA-32q9-m5qr-9j2v).
-        if !composite.residual_data.is_empty() {
-            let segments = decode_residual_layer(composite.residual_data)?;
-            let max_offset = output.len();
-            let mut offset = 0;
-            for seg in &segments {
-                // Trim each segment's run_length to the bytes remaining in the
-                // output buffer. When a segment's declared run would exceed
-                // the buffer, the excess is intentionally dropped (not a
-                // parse error) so a single malformed segment cannot CPU-spin
-                // the decoder. Subsequent segments are also skipped via the
-                // `break` below once the buffer is full.
-                let pixels_remaining = (max_offset.saturating_sub(offset)) / 4;
-                let effective_run = u32::try_from(pixels_remaining).unwrap_or(u32::MAX).min(seg.run_length);
-                for _ in 0..effective_run {
-                    output[offset] = seg.blue;
-                    output[offset + 1] = seg.green;
-                    output[offset + 2] = seg.red;
-                    output[offset + 3] = 0xFF; // Alpha
-                    offset += 4;
+        // Expand into the bounded output directly. Even after filling the last
+        // pixel, validate the remaining encoded factors as before.
+        let pixels = bytemuck::cast_slice_mut::<u8, [u8; 4]>(output);
+        let mut offset = 0;
+        visit_residual_layer(composite.residual_data, |segment| {
+            let count = usize::try_from(segment.run_length)
+                .unwrap_or(usize::MAX)
+                .min(pixels.len() - offset);
+            pixels[offset..offset + count].fill([segment.blue, segment.green, segment.red, 0xFF]);
+            offset += count;
+        })?;
+
+        // Layer 2: Bands (V-bar cached columns) - composite on top.
+        for band in decode_bands_layer(composite.bands_data)? {
+            let band_height = band.y_end - band.y_start + 1;
+            let background = [band.blue_bkg, band.green_bkg, band.red_bkg];
+            let rows = usize::from(band_height.min(height.saturating_sub(band.y_start)));
+            for (col_offset, vbar) in band.vbars.iter().enumerate() {
+                // Cache cursors track the wire sequence, including clipped columns.
+                let column = self.resolve_vbar(vbar, band_height, background)?;
+                let x = usize::from(band.x_start) + col_offset;
+                if x >= w || rows == 0 {
+                    continue;
                 }
-                if offset >= max_offset {
-                    break;
-                }
-            }
-        }
 
-        // Layer 2: Bands (V-bar cached columns) - composite on top
-        if !composite.bands_data.is_empty() {
-            let bands = decode_bands_layer(composite.bands_data)?;
-            for band in &bands {
-                let band_height = band.y_end - band.y_start + 1;
-                for (col_offset, vbar) in band.vbars.iter().enumerate() {
-                    let x = usize::from(band.x_start) + col_offset;
-                    if x >= w {
-                        continue;
-                    }
-
-                    let full_vbar =
-                        self.resolve_vbar(vbar, band_height, band.blue_bkg, band.green_bkg, band.red_bkg)?;
-
-                    // Blit the full V-bar column into the output
-                    let pixel_rows = full_vbar.pixels.len() / 3;
-                    for row in 0..pixel_rows {
-                        let y = usize::from(band.y_start) + row;
-                        let dst_offset = (y * w + x) * 4;
-                        let src_offset = row * 3;
-                        if dst_offset + 3 < output.len() && src_offset + 2 < full_vbar.pixels.len() {
-                            output[dst_offset] = full_vbar.pixels[src_offset];
-                            output[dst_offset + 1] = full_vbar.pixels[src_offset + 1];
-                            output[dst_offset + 2] = full_vbar.pixels[src_offset + 2];
-                            output[dst_offset + 3] = 0xFF;
-                        }
-                    }
+                let first = usize::from(band.y_start) * w + x;
+                for (dst, bgr) in pixels[first..]
+                    .iter_mut()
+                    .step_by(w)
+                    .take(rows)
+                    .zip(column.chunks_exact(3))
+                {
+                    *dst = [bgr[0], bgr[1], bgr[2], 0xFF];
                 }
             }
         }
@@ -224,58 +201,37 @@ impl ClearCodecDecoder {
         Ok(())
     }
 
-    fn resolve_vbar(
-        &mut self,
-        vbar: &VBar<'_>,
-        band_height: u16,
-        bg_blue: u8,
-        bg_green: u8,
-        bg_red: u8,
-    ) -> DecodeResult<FullVBar> {
-        // A server can refer to a cache entry this decoder never stored, and FreeRDP's clear.c keeps decoding.
-        // It reads an empty full V-bar entry as a zero-filled column of the band height.
-        // It reads an empty short V-bar entry as zero pixels, so the rebuilt column is the band background.
-        match vbar {
-            VBar::CacheHit { index } => Ok(self.vbar_cache.get_vbar(*index).cloned().unwrap_or_else(|| FullVBar {
-                pixels: vec![0; usize::from(band_height) * 3],
-            })),
-            VBar::ShortCacheHit { index, y_on } => {
-                let (pixel_count, pixels) = match self.vbar_cache.get_short_vbar(*index) {
-                    Some(cached_short) => (cached_short.pixel_count, cached_short.pixels.clone()),
-                    None => (0, Vec::new()),
-                };
-                // MS-RDPEGFX 2.2.4.1.1.2.1.1.2: the short V-bar must fit in the band below yOn.
-                if usize::from(band_height) < usize::from(*y_on) + usize::from(pixel_count) {
-                    return Err(invalid_field_err!(
-                        "shortVBarYOn",
-                        "y_on + pixel_count exceeds band height"
-                    ));
-                }
-                // Create a modified short vbar with the y_on from this reference
-                let modified = ShortVBar {
-                    y_on: *y_on,
-                    pixel_count,
-                    pixels,
-                };
-                let full = VBarCache::reconstruct_full_vbar(&modified, band_height, bg_blue, bg_green, bg_red);
-                // Store reconstructed full V-bar in cache
-                self.vbar_cache.store_vbar(full.clone());
-                Ok(full)
+    fn resolve_vbar(&mut self, vbar: &VBar<'_>, band_height: u16, background: [u8; 3]) -> DecodeResult<&[u8]> {
+        let (index, y_on) = match vbar {
+            VBar::CacheHit { index } => {
+                // Match FreeRDP's zero-filled column for an empty full cache slot.
+                const { assert!(MAX_BAND_HEIGHT == 52) }
+                const BLACK: [u8; 52 * 3] = [0; 52 * 3];
+                return Ok(self
+                    .vbar_cache
+                    .get_vbar(*index)
+                    .map_or(&BLACK[..], |bar| bar.pixels.as_slice()));
             }
+            VBar::ShortCacheHit { index, y_on } => (*index, *y_on),
             VBar::ShortCacheMiss(miss) => {
-                let short = ShortVBar {
-                    y_on: miss.y_on,
-                    pixel_count: miss.y_off_delta,
-                    pixels: miss.pixel_data.to_vec(),
-                };
-                // Store in short V-bar cache
-                self.vbar_cache.store_short_vbar(short.clone());
-                // Reconstruct and store full V-bar
-                let full = VBarCache::reconstruct_full_vbar(&short, band_height, bg_blue, bg_green, bg_red);
-                self.vbar_cache.store_vbar(full.clone());
-                Ok(full)
+                let index = self
+                    .vbar_cache
+                    .store_short_column(miss.y_on, miss.y_off_delta, miss.pixel_data);
+                (index, miss.y_on)
             }
+        };
+        // An empty short slot is a background-only column. The reference
+        // supplies a fresh yOn, independent of the position used on insertion.
+        let len = self.vbar_cache.get_short_vbar(index).map_or(0, |bar| bar.pixel_count);
+        if u16::from(y_on) + u16::from(len) > band_height {
+            return Err(invalid_field_err!(
+                "shortVBarYOn",
+                "y_on + pixel_count exceeds band height"
+            ));
         }
+        Ok(self
+            .vbar_cache
+            .expand_short_column(index, y_on, band_height, background))
     }
 
     fn decode_subcodec_region(
@@ -586,6 +542,51 @@ mod tests {
     use ironrdp_pdu::codecs::clearcodec::{FLAG_CACHE_RESET, FLAG_GLYPH_HIT};
 
     use super::*;
+
+    #[test]
+    fn clipped_columns_advance_both_caches_and_hits_respect_band_height() {
+        // oracle: the second (clipped) column occupies slot 1 of both rings.
+        // Its first pixel reappears in the next band. Neither hit may paint the last row.
+        let bands = [
+            0, 0, 1, 0, 0, 0, 1, 0, 9, 8, 7, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 0, 2, 0, 2, 0, 0, 0, 0, 1, 0x80, 0, 0, 0, 0,
+            3, 0, 3, 0, 0, 0, 0, 1, 0x40, 0,
+        ];
+        let mut output = [0; 20];
+        ClearCodecDecoder::new()
+            .decode_composite(
+                &CompositePayload {
+                    residual_data: &[],
+                    bands_data: &bands,
+                    subcodec_data: &[],
+                },
+                &mut output,
+                1,
+                5,
+            )
+            .unwrap();
+        assert_eq!(
+            output,
+            [9, 8, 7, 255, 9, 8, 7, 255, 1, 2, 3, 255, 1, 2, 3, 255, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn residual_decoding_still_checks_truncated_factors_after_a_full_run() {
+        // oracle: a one-pixel image consumes the first segment, but the next
+        // factor is incomplete. The caller must still receive the parse error.
+        let mut output = [0; 4];
+        let result = ClearCodecDecoder::new().decode_composite(
+            &CompositePayload {
+                residual_data: &[1, 2, 3, 1, 4, 5, 6, 0xFF],
+                bands_data: &[],
+                subcodec_data: &[],
+            },
+            &mut output,
+            1,
+            1,
+        );
+        assert!(result.is_err());
+    }
 
     fn make_residual_only_stream(width: u16, height: u16, blue: u8, green: u8, red: u8) -> Vec<u8> {
         let pixel_count = u32::from(width) * u32::from(height);

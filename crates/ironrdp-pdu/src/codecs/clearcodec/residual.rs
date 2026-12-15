@@ -33,6 +33,14 @@ impl RgbRunSegment {
 /// expanding them into a pixel buffer of `width * height` pixels.
 pub fn decode_residual_layer(data: &[u8]) -> DecodeResult<Vec<RgbRunSegment>> {
     let mut segments = Vec::new();
+    visit_residual_layer(data, |segment| segments.push(segment))?;
+    Ok(segments)
+}
+
+/// Visit residual runs in wire order without allocating an intermediate list.
+///
+/// A truncated factor returns an error even if earlier runs have already been visited.
+pub fn visit_residual_layer(data: &[u8], mut visit: impl FnMut(RgbRunSegment)) -> DecodeResult<()> {
     let mut src = ReadCursor::new(data);
 
     while src.len() >= RgbRunSegment::MIN_SIZE {
@@ -54,7 +62,7 @@ pub fn decode_residual_layer(data: &[u8]) -> DecodeResult<Vec<RgbRunSegment>> {
             }
         };
 
-        segments.push(RgbRunSegment {
+        visit(RgbRunSegment {
             blue,
             green,
             red,
@@ -62,7 +70,7 @@ pub fn decode_residual_layer(data: &[u8]) -> DecodeResult<Vec<RgbRunSegment>> {
         });
     }
 
-    Ok(segments)
+    Ok(())
 }
 
 /// Encode residual layer data from a sequence of BGR run segments.

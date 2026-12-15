@@ -581,9 +581,7 @@ impl Compositor {
         src_rect: &ExclusiveRectangle,
         dst_points: &[Point],
     ) {
-        // Read the source region into an owned tile first, so a scroll within one
-        // surface (src_id == dst_id) reads pre-move pixels and never aliases.
-        let Some(src) = self.surfaces.get(&src_id) else {
+        let Some(src) = self.surfaces.get_mut(&src_id) else {
             return;
         };
         // Clamp the copy to the source surface: the tile is exactly the valid
@@ -599,6 +597,17 @@ impl Compositor {
             .bottom
             .saturating_sub(src_rect.top)
             .min(src.height.saturating_sub(src_rect.top));
+        if w == 0 || h == 0 || dst_points.is_empty() {
+            return;
+        }
+        if src_id == dst_id {
+            if let [point] = dst_points {
+                scroll_region(src.canvas_mut(), (src_rect.left, src_rect.top), point, w, h);
+                self.record_dirty(dst_id, point.x, point.y, w, h);
+                return;
+            }
+        }
+        // Multiple destinations must all see the original, pre-scroll pixels.
         let tile = copy_region(&src.data, src.width, src_rect.left, src_rect.top, w, h);
 
         if let Some(dst) = self.surfaces.get_mut(&dst_id) {
@@ -1094,6 +1103,29 @@ fn copy_scaled_region(
     out
 }
 
+/// Scroll an already source-clipped rectangle in place. Move downward copies
+/// bottom-up so unread rows survive. copy_within handles horizontal overlap.
+fn scroll_region(canvas: CanvasMut<'_>, (x, y): (u16, u16), point: &Point, w: u16, h: u16) {
+    let cols = usize::from(w.min(canvas.width.saturating_sub(point.x)));
+    let rows = usize::from(h.min(canvas.height.saturating_sub(point.y)));
+    if cols == 0 || rows == 0 || (x, y) == (point.x, point.y) {
+        return;
+    }
+    let stride = usize::from(canvas.width) * BYTES_PER_PIXEL;
+    let src = usize::from(y) * stride + usize::from(x) * BYTES_PER_PIXEL;
+    let dst = usize::from(point.y) * stride + usize::from(point.x) * BYTES_PER_PIXEL;
+    let len = cols * BYTES_PER_PIXEL;
+    if len == stride {
+        canvas.data.copy_within(src..src + rows * stride, dst);
+        return;
+    }
+    for i in 0..rows {
+        let row = if point.y > y { rows - 1 - i } else { i };
+        let offset = row * stride;
+        canvas.data.copy_within(src + offset..src + offset + len, dst + offset);
+    }
+}
+
 /// Write a tightly-packed RGBA8888 buffer into a sub-rectangle of a canvas,
 /// clipping to the canvas bounds.
 fn blit_region(dst: CanvasMut<'_>, x: u16, y: u16, w: u16, h: u16, src: &[u8]) {
@@ -1141,13 +1173,24 @@ fn write_alpha_run(dst: &mut CanvasMut<'_>, (x, y, w): (u16, u16, u16), first_pi
         }
         let count = (width - col).min(len - offset);
         let row_base = (usize::from(y) + row) * stride + usize::from(x) * BYTES_PER_PIXEL;
-        for i in 0..count.min(visible_cols.saturating_sub(col)) {
-            let value = match run {
-                AlphaRun::Values(values) => values[offset + i],
-                AlphaRun::Fill { value, .. } => value,
-            };
-            if let Some(byte) = dst.data.get_mut(row_base + (col + i) * BYTES_PER_PIXEL + 3) {
-                *byte = value;
+        let visible = count.min(visible_cols.saturating_sub(col));
+        let start = row_base + col * BYTES_PER_PIXEL;
+        let end = (start + visible * BYTES_PER_PIXEL).min(dst.data.len());
+        let pixels = dst
+            .data
+            .get_mut(start..end)
+            .unwrap_or_default()
+            .chunks_exact_mut(BYTES_PER_PIXEL);
+        match run {
+            AlphaRun::Values(values) => {
+                for (px, &alpha) in pixels.zip(&values[offset..offset + visible]) {
+                    px[3] = alpha;
+                }
+            }
+            AlphaRun::Fill { value, .. } => {
+                for px in pixels {
+                    px[3] = value;
+                }
             }
         }
         pixel += count;
@@ -1165,12 +1208,14 @@ fn blit_color_region(dst: CanvasMut<'_>, x: u16, y: u16, w: u16, h: u16, src: &[
     for row in 0..copy_rows {
         let dst_start = (usize::from(y) + row) * dst_stride + usize::from(x) * BYTES_PER_PIXEL;
         let src_start = row * src_stride;
-        for col in 0..copy_cols {
-            let d = dst_start + col * BYTES_PER_PIXEL;
-            let s = src_start + col * BYTES_PER_PIXEL;
-            if let (Some(dst_pixel), Some(src_pixel)) = (dst.data.get_mut(d..d + 3), src.get(s..s + 3)) {
-                dst_pixel.copy_from_slice(src_pixel);
-            }
+        let dst_row = dst.data.get_mut(dst_start..).unwrap_or_default();
+        let src_row = src.get(src_start..).unwrap_or_default();
+        for (pixel, color) in dst_row
+            .chunks_exact_mut(BYTES_PER_PIXEL)
+            .zip(src_row.chunks_exact(BYTES_PER_PIXEL))
+            .take(copy_cols)
+        {
+            pixel[..3].copy_from_slice(&color[..3]);
         }
     }
 }
@@ -1184,11 +1229,14 @@ fn fill_region(dst: CanvasMut<'_>, x: u16, y: u16, w: u16, h: u16, px: [u8; 4]) 
     for row in 0..copy_rows {
         let dst_y = usize::from(y) + row;
         let base = dst_y * dst_stride + usize::from(x) * BYTES_PER_PIXEL;
-        for col in 0..copy_cols {
-            let offset = base + col * BYTES_PER_PIXEL;
-            if offset + BYTES_PER_PIXEL <= dst.data.len() {
-                dst.data[offset..offset + BYTES_PER_PIXEL].copy_from_slice(&px);
-            }
+        for pixel in dst
+            .data
+            .get_mut(base..)
+            .unwrap_or_default()
+            .chunks_exact_mut(BYTES_PER_PIXEL)
+            .take(copy_cols)
+        {
+            pixel.copy_from_slice(&px);
         }
     }
 }
@@ -1204,6 +1252,75 @@ mod tests {
             right,
             bottom,
         }
+    }
+
+    // oracle: snapshot semantics for each move, including vertical and horizontal
+    // overlap, full-width scrolls, and partially or entirely clipped destinations.
+    #[test]
+    fn in_place_scroll_matches_a_snapshot_in_every_direction() {
+        let pixels: Vec<u8> = (0..80).collect();
+        for (x, y) in [(0, 0), (1, 1), (0, 2), (2, 0)] {
+            let w = 5 - x;
+            let h = 4 - y;
+            let snapshot = copy_region(&pixels, 5, x, y, w, h);
+            for dx in 0..=5 {
+                for dy in 0..=4 {
+                    let mut expected = pixels.clone();
+                    blit_region(
+                        CanvasMut {
+                            data: &mut expected,
+                            width: 5,
+                            height: 4,
+                        },
+                        dx,
+                        dy,
+                        w,
+                        h,
+                        &snapshot,
+                    );
+                    let mut result = pixels.clone();
+                    scroll_region(
+                        CanvasMut {
+                            data: &mut result,
+                            width: 5,
+                            height: 4,
+                        },
+                        (x, y),
+                        &Point { x: dx, y: dy },
+                        w,
+                        h,
+                    );
+                    assert_eq!(result, expected, "({x},{y}) to ({dx},{dy})");
+                }
+            }
+        }
+    }
+
+    // oracle: a run starts mid-row, skips the clipped right edge, then ends below the canvas.
+    #[test]
+    fn alpha_runs_clip_without_changing_colors_or_losing_the_source_offset() {
+        let mut data = [11; 24];
+        let mut canvas = CanvasMut {
+            data: &mut data,
+            width: 3,
+            height: 2,
+        };
+        write_alpha_run(
+            &mut canvas,
+            (1, 0, 4),
+            1,
+            AlphaRun::Values(&[1, 2, 3, 4, 5, 6, 7, 8, 9]),
+        );
+        assert_eq!(
+            canvas.data.iter().skip(3).step_by(4).copied().collect::<Vec<_>>(),
+            [11, 11, 1, 11, 4, 5]
+        );
+        write_alpha_run(&mut canvas, (1, 0, 4), 1, AlphaRun::Fill { value: 22, len: 9 });
+        assert_eq!(
+            canvas.data.iter().skip(3).step_by(4).copied().collect::<Vec<_>>(),
+            [11, 11, 22, 11, 22, 22]
+        );
+        assert!(canvas.data.chunks_exact(4).all(|pixel| pixel[..3] == [11; 3]));
     }
 
     /// A translucent bitmap on a window-mapped surface drains one window update
