@@ -2577,6 +2577,13 @@ impl ConfigBuilder {
         self
     }
 
+    #[cfg_attr(
+        not(all(feature = "gateway", feature = "entra-auth")),
+        expect(
+            clippy::unused_self,
+            reason = "only builds with AVD support inspect the transport and properties"
+        )
+    )]
     fn is_avd_gateway(&self) -> bool {
         #[cfg(all(feature = "gateway", feature = "entra-auth"))]
         {
