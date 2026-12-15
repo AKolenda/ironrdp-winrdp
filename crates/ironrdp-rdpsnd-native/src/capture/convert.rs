@@ -1,24 +1,33 @@
-//! Streaming mono/stereo conversion for devices that cannot open the requested
+//! Streaming PCM conversion for devices that cannot open the requested
 //! capture layout. Keep the fractional clock across callbacks and packet boundaries.
 
 use cpal::StreamConfig;
+
+// Match the playback backend's ceiling of eight interleaved channels.
+const MAX_CHANNELS: usize = 8;
+type Frame = [i16; MAX_CHANNELS];
+
+pub(super) fn supported(channels: u16, rate: u32) -> bool {
+    (1..=MAX_CHANNELS).contains(&usize::from(channels)) && (4_000..=192_000).contains(&rate)
+}
 
 pub(super) struct Converter {
     input_channels: u16,
     output_channels: u16,
     input_rate: u32,
     output_rate: u32,
-    left: Option<i16>,
+    input: Frame,
+    filled: usize,
     phase: u32,
-    sum: [i64; 2],
-    previous: Option<[i16; 2]>,
+    sum: [i64; MAX_CHANNELS],
+    previous: Option<Frame>,
 }
 
 impl Converter {
     pub(super) fn new(input: &StreamConfig, output: &StreamConfig) -> Option<Self> {
         // Bound both the rate ratio and the work each device frame can trigger.
         for config in [input, output] {
-            if !(1..=2).contains(&config.channels) || !(4_000..=192_000).contains(&config.sample_rate) {
+            if !supported(config.channels, config.sample_rate) {
                 return None;
             }
         }
@@ -27,33 +36,37 @@ impl Converter {
             output_channels: output.channels,
             input_rate: input.sample_rate,
             output_rate: output.sample_rate,
-            left: None,
+            input: Frame::default(),
+            filled: 0,
             phase: 0,
-            sum: [0; 2],
+            sum: [0; MAX_CHANNELS],
             previous: None,
         })
     }
 
     pub(super) fn push(&mut self, samples: impl Iterator<Item = i16>, mut emit: impl FnMut(i16)) {
+        let inputs = usize::from(self.input_channels);
+        let channels = usize::from(self.output_channels);
         for sample in samples {
-            let frame = if self.input_channels == 1 {
-                [sample, sample]
-            } else if let Some(left) = self.left.take() {
-                if self.output_channels == 1 {
-                    let mean = i32::midpoint(i32::from(left), i32::from(sample));
-                    [i16::try_from(mean).expect("average fits in i16"), 0]
-                } else {
-                    [left, sample]
-                }
-            } else {
-                self.left = Some(sample);
+            self.input[self.filled] = sample;
+            self.filled += 1;
+            if self.filled != inputs {
                 continue;
-            };
-
-            let channels = usize::from(self.output_channels);
+            }
+            self.filled = 0;
+            // CPAL's channel count does not identify speaker positions.
+            // Preserve lane order and silence unused lanes, except for a
+            // mono source mirrored to the front pair or a mono mixdown.
+            let mut frame = self.input;
+            if inputs == 1 && 1 < channels {
+                frame[1] = frame[0];
+            } else if channels == 1 && 1 < inputs {
+                let sum: i32 = frame[..inputs].iter().copied().map(i32::from).sum();
+                frame[0] = i16::try_from(sum / i32::from(self.input_channels)).expect("mean fits in i16");
+            }
             if self.input_rate == self.output_rate {
                 frame[..channels].iter().copied().for_each(&mut emit);
-            } else if self.input_rate > self.output_rate {
+            } else if self.output_rate < self.input_rate {
                 // Downsample by averaging the covered part of each input
                 // frame. No input samples are skipped between output frames.
                 let mut remaining = self.output_rate;
@@ -135,5 +148,30 @@ mod tests {
             }
             assert_eq!(produced, output);
         }
+    }
+
+    // oracle: reference per-lane means of two six-channel frames split across callbacks.
+    #[test]
+    fn multichannel_resampling_preserves_each_lane() {
+        let mut converter = Converter::new(&config(6, 48000), &config(6, 24000)).unwrap();
+        let mut out = Vec::new();
+        converter.push([0, 10, 20, 30, 40].into_iter(), |s| out.push(s));
+        assert!(out.is_empty());
+        converter.push([50, 2, 14, 26, 38, 50, 62].into_iter(), |s| out.push(s));
+        assert_eq!(out, [1, 12, 23, 34, 45, 56]);
+    }
+
+    // oracle: reference a constant mono mix with no stale samples in extra lanes.
+    #[test]
+    fn widening_and_mixing_microphone_channels_are_bounded() {
+        let mut out = Vec::new();
+        let mut wider = Converter::new(&config(2, 48000), &config(8, 48000)).unwrap();
+        wider.push([120, -80].into_iter(), |s| out.push(s));
+        assert_eq!(out, [120, -80, 0, 0, 0, 0, 0, 0]);
+        let mut mono = Converter::new(&config(8, 48000), &config(1, 48000)).unwrap();
+        let mut mixed = Vec::new();
+        mono.push(out.into_iter().chain([i16::MIN; 8]), |s| mixed.push(s));
+        assert_eq!(mixed, [5, i16::MIN]);
+        assert!(Converter::new(&config(9, 48000), &config(1, 48000)).is_none());
     }
 }

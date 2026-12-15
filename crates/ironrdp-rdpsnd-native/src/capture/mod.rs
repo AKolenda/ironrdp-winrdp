@@ -41,7 +41,7 @@ pub struct CaptureConfig {
 
 /// CPAL-backed MS-RDPEAI capture handler.
 ///
-/// The device records in the requested format when possible. A fixed-rate mono or stereo
+/// The device records in the requested format when possible. A fixed-rate multichannel
 /// microphone can also feed the negotiated stream by conversion. The capture packet size stays
 /// fixed at the value established by Open. Format changes replace the converter and encoder
 /// in place, even when the rate or channel count changes.
@@ -280,8 +280,7 @@ impl RdpeaiCaptureHandler for RdpeaiCaptureBackend {
         let mut chosen: Vec<AudioFormat> = server_formats
             .iter()
             .filter(|format| {
-                (1..=2).contains(&format.n_channels)
-                    && (4_000..=192_000).contains(&format.n_samples_per_sec)
+                convert::supported(format.n_channels, format.n_samples_per_sec)
                     && ((is_pcm_capture_format(format) && format.bits_per_sample == 16)
                         || AudioEncoder::supports(format))
             })
@@ -706,6 +705,37 @@ mod tests {
         assert!(backend.set_format(&pcm_format(2, 48_000, 16), 4));
         push_samples(&backend.sink_state, [1, 2].into_iter(), &stop);
         assert_eq!(rx.try_recv().unwrap(), [1, 0, 2, 0]);
+    }
+
+    // oracle: reference ITU-T G.711 A-law encodes signed PCM zero as 0xD5.
+    #[test]
+    fn capture_switches_between_six_channel_pcm_stereo_and_mono_alaw() {
+        let source = stream_config(&pcm_format(6, 16_000, 16));
+        let (tx, rx) = mpsc::channel();
+        let mut backend = RdpeaiCaptureBackend::new();
+        *backend.sink_state.lock().unwrap() = Some(SinkState {
+            sink: Box::new(move |bytes| tx.send(bytes).unwrap()),
+            packet_size: 12,
+            encoder: None,
+            source: source.clone(),
+            target: source,
+            converter: None,
+            pcm: Vec::new(),
+        });
+        let stop = backend.stop_signal();
+        let samples = [1, -1, 2, -2, 3, -3];
+        push_samples(&backend.sink_state, samples.into_iter(), &stop);
+        assert_eq!(rx.try_recv().unwrap(), [1, 0, 255, 255, 2, 0, 254, 255, 3, 0, 253, 255]);
+        assert!(backend.set_format(&pcm_format(2, 16_000, 16), 12));
+        push_samples(&backend.sink_state, samples.into_iter().cycle().take(18), &stop);
+        assert_eq!(rx.try_recv().unwrap(), [1, 0, 255, 255].repeat(3));
+        let alaw = ironrdp_rdpsnd::codec::alaw_format(1, 8_000);
+        assert!(backend.set_format(&alaw, 12));
+        push_samples(&backend.sink_state, samples.into_iter().cycle().take(72), &stop);
+        assert_eq!(rx.try_recv().unwrap(), [0xD5; 6]);
+        assert!(backend.set_format(&pcm_format(6, 16_000, 16), 12));
+        push_samples(&backend.sink_state, [7; 6].into_iter(), &stop);
+        assert_eq!(rx.try_recv().unwrap(), [7, 0].repeat(6));
     }
 
     #[test]
