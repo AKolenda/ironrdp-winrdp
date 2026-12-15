@@ -1887,3 +1887,43 @@ fn a_packet_beyond_the_receive_window_is_counted_and_not_acknowledged() {
     assert_eq!(stats.duplicates, 0);
     assert_eq!(stats.recv_highest, 200);
 }
+
+// oracle: MS-RDPEUDP 3.1.1.7. The missing head consumes one slot. After
+// it arrives, every buffered payload must be delivered exactly once, in order.
+#[test]
+fn a_delayed_head_preserves_the_burst_inside_the_advertised_window() {
+    for (log_window_size, dropped) in [(6, 237u32), (9, 0)] {
+        let mut config = default_config(100);
+        config.offer_version = UdpVersion::V2;
+        config.cookie_hash = None;
+        config.log_window_size = log_window_size;
+        let (mut client, mut server, t) = handshake(config, u32::MAX - 100);
+        assert_eq!(client.poll_event(), Some(Event::Connected));
+        assert_eq!(server.poll_event(), Some(Event::Connected));
+        let start = later(t, 200);
+        server.send(vec![0; 4]).unwrap();
+        let mut first = server.poll_transmit(start).unwrap().contents;
+        let mut packet: V1Datagram = decode(&first).unwrap();
+        // Hold the first packet. Feed a fixed burst irrespective of the
+        // advertised window to measure receiver capacity in isolation.
+        for offset in 1u32..=300 {
+            let source = packet.data.as_mut().unwrap();
+            source.header.sn_coded = source.header.sn_coded.wrapping_add(1);
+            source.header.sn_source_start = source.header.sn_source_start.wrapping_add(1);
+            source.payload = offset.to_le_bytes().to_vec();
+            client.handle_datagram(&mut encode_vec(&packet).unwrap(), start).unwrap();
+            let _ = client.poll_transmit(start);
+        }
+        assert!(client.poll_event().is_none());
+        client.handle_datagram(&mut first, later(start, 90)).unwrap();
+        let mut delivered = 0u32;
+        while let Some(event) = client.poll_event() {
+            assert_eq!(event, Event::DataReceived(delivered.to_le_bytes().to_vec()));
+            delivered += 1;
+        }
+        assert_eq!(delivered, 301 - dropped);
+        let stats = client.v1_stats().unwrap();
+        assert_eq!(stats.window_drops, u64::from(dropped));
+        assert_eq!(stats.duplicates, 0);
+    }
+}
