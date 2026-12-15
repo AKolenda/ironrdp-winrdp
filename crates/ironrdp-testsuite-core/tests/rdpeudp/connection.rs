@@ -1911,7 +1911,9 @@ fn a_delayed_head_preserves_the_burst_inside_the_advertised_window() {
             source.header.sn_coded = source.header.sn_coded.wrapping_add(1);
             source.header.sn_source_start = source.header.sn_source_start.wrapping_add(1);
             source.payload = offset.to_le_bytes().to_vec();
-            client.handle_datagram(&mut encode_vec(&packet).unwrap(), start).unwrap();
+            client
+                .handle_datagram(&mut encode_vec(&packet).unwrap(), start)
+                .unwrap();
             let _ = client.poll_transmit(start);
         }
         assert!(client.poll_event().is_none());
