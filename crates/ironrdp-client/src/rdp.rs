@@ -1400,6 +1400,10 @@ struct InFlightResize {
 // The 8s timeout reflects a 30-connection comparison where 3s was too short during slow post-login DVC negotiation.
 const DISPLAY_CONTROL_READY_TIMEOUT: Duration = Duration::from_secs(8);
 
+// Give the server time to reset graphics or start reactivation. An active,
+// locally scaled desktop need not wait eight seconds behind an ignored size.
+const RESIZE_SUPERSEDE_GRACE: Duration = Duration::from_millis(600);
+
 // Cooldown observed before firing a brand new NLA/CredSSP handshake after a resize
 // fallback. Without it, a fallback reconnect can immediately follow the initial
 // CapabilitiesTimedOut reconnect (itself already a full CredSSP handshake), and some
@@ -1425,6 +1429,10 @@ struct ResizeQueue {
     /// The last request followed by a matching output reset or reactivation. Connection
     /// parameters alone do not establish which layout the server accepted.
     confirmed_layout: Option<ResizeRequest>,
+    // Display Control has no request IDs. Remember only the sizes we replaced
+    // early, each until its original deadline (at most one per grace period).
+    superseded: Vec<((u16, u16), tokio::time::Instant)>,
+    latest_window: Option<ResizeRequest>,
 }
 
 impl ResizeQueue {
@@ -1432,13 +1440,27 @@ impl ResizeQueue {
         request.layout.is_none() && matches!(self.fallback, ResizeFallback::ScaleLocally)
     }
 
+    // Only the active loop uses this shorter deadline. Once Deactivate All
+    // arrives, the activation sequence still has its full timeout.
+    fn active_deadline(&self, sent: &InFlightResize) -> tokio::time::Instant {
+        if self.keeps_connection(&sent.request)
+            && let Some(next) = &self.pending
+            && self.keeps_connection(&next.request)
+            && !sent.request.matches_size((next.request.width, next.request.height))
+        {
+            sent.deadline - (DISPLAY_CONTROL_READY_TIMEOUT - RESIZE_SUPERSEDE_GRACE)
+        } else {
+            sent.deadline
+        }
+    }
+
     fn deadline(&self) -> Option<tokio::time::Instant> {
         // A local scaler can keep the latest request until late capabilities arrive.
         // In-flight requests still expire so a silent server cannot block later resizes.
         let pending = self.pending.as_ref().filter(|p| !self.keeps_connection(&p.request));
         match (self.in_flight.as_ref(), pending) {
-            (Some(in_flight), Some(pending)) => Some(core::cmp::min(in_flight.deadline, pending.deadline)),
-            (Some(in_flight), None) => Some(in_flight.deadline),
+            (Some(in_flight), Some(pending)) => Some(core::cmp::min(self.active_deadline(in_flight), pending.deadline)),
+            (Some(in_flight), None) => Some(self.active_deadline(in_flight)),
             (None, Some(pending)) => Some(pending.deadline),
             (None, None) => None,
         }
@@ -1453,6 +1475,16 @@ impl ResizeQueue {
 
     fn mark_in_flight(&mut self, request: ResizeRequest, desktop_size: (u16, u16)) {
         self.pending = None;
+        if !self.superseded.is_empty() {
+            if self.keeps_connection(&request) {
+                // The user may have returned to a previous size during a drag.
+                self.superseded.retain(|&(size, _)| !request.matches_size(size));
+                self.latest_window = Some(request.clone());
+            } else {
+                self.superseded.clear();
+                self.latest_window = None;
+            }
+        }
         // A single-monitor scale or physical-size update may not cause any
         // pixel change. Waiting for a reset here would block the next actual
         // resize until the fallback timeout. Keep multi-monitor changes in
@@ -1469,6 +1501,24 @@ impl ResizeQueue {
     }
 
     fn completed(&mut self, desktop_size: (u16, u16)) -> bool {
+        if !self.superseded.is_empty() {
+            let now = tokio::time::Instant::now();
+            self.superseded.retain(|&(_, deadline)| now < deadline);
+            if let Some(index) = self.superseded.iter().position(|&(size, _)| size == desktop_size) {
+                self.superseded.swap_remove(index);
+                // A late reset does not acknowledge the newer request. If the
+                // newer size was applied first, restore it once for this reset.
+                self.confirmed_layout = None;
+                if self.pending.is_none()
+                    && self.in_flight.is_none()
+                    && let Some(latest) = self.latest_window.clone()
+                {
+                    self.defer(latest);
+                }
+                return false;
+            }
+        }
+
         if let Some(in_flight) = self.in_flight.take() {
             if in_flight.request.matches_size(desktop_size) {
                 self.confirmed_layout = Some(in_flight.request);
@@ -1546,9 +1596,16 @@ impl ResizeQueue {
         desktop_size: (u16, u16),
     ) -> Option<(ResizeRequest, DisplayResizeFallbackReason)> {
         let expired = if let Some(in_flight) = self.in_flight.as_ref()
-            && now >= in_flight.deadline
+            && now >= self.active_deadline(in_flight)
         {
             if self.keeps_connection(&in_flight.request) {
+                if now < in_flight.deadline {
+                    let obsolete = (in_flight.request.width, in_flight.request.height);
+                    self.superseded
+                        .retain(|&(size, deadline)| now < deadline && size != obsolete);
+                    self.superseded.push((obsolete, in_flight.deadline));
+                    self.latest_window = None;
+                }
                 debug!("Display resize was not acknowledged, keeping the current connection");
                 self.in_flight = None;
                 self.confirmed_layout = None;
@@ -9360,6 +9417,108 @@ mod tests {
             })
             .disables_pnp()
         );
+    }
+
+    fn local_resize_queue() -> ResizeQueue {
+        ResizeQueue {
+            fallback: ResizeFallback::ScaleLocally,
+            ..ResizeQueue::default()
+        }
+    }
+
+    // oracle: mutant another ignored layout or an intermediate drag event restarts the eight-second wait.
+    #[test]
+    fn a_newer_window_size_waits_only_for_the_first_grace_period() {
+        let mut queue = local_resize_queue();
+        let size = (800, 600);
+        let first = resize_request(1024, 768);
+        queue.mark_in_flight(first.clone(), size);
+        let hard = queue.deadline().unwrap();
+        queue.defer(first);
+        assert_eq!(queue.deadline(), Some(hard));
+
+        queue.defer(resize_request(1280, 720));
+        let early = queue.deadline().unwrap();
+        assert_eq!(hard - early, DISPLAY_CONTROL_READY_TIMEOUT - Duration::from_millis(600));
+        queue.defer(resize_request(1440, 900));
+        assert_eq!(queue.deadline(), Some(early));
+        assert_eq!(queue.timed_out_request(early - Duration::from_nanos(1), size), None);
+        assert!(queue.in_flight.is_some());
+        assert_eq!(queue.timed_out_request(early, size), None);
+        assert!(queue.in_flight.is_none());
+        assert_eq!(queue.pending_request(size), Some(resize_request(1440, 900)));
+        assert!(queue.deadline().is_none());
+    }
+
+    // oracle: mutant the earlier reset consumes the replacement or forces a redundant layout.
+    #[test]
+    fn a_slow_first_reset_keeps_the_newer_layout_in_flight() {
+        let mut queue = local_resize_queue();
+        let size = (800, 600);
+        queue.mark_in_flight(resize_request(1024, 768), size);
+        queue.defer(resize_request(1280, 720));
+        let early = queue.deadline().unwrap();
+        assert_eq!(queue.timed_out_request(early, size), None);
+        let next = queue.pending_request(size).unwrap();
+        queue.mark_in_flight(next.clone(), size);
+        assert!(!queue.completed((1024, 768)));
+        assert!(queue.in_flight.is_some());
+        assert!(queue.pending.is_none());
+        assert!(queue.completed((1280, 720)));
+        assert!(queue.asks_for_current_layout(&next, (1280, 720)));
+    }
+
+    // oracle: mutant an out-of-order reset leaves the desktop at the obsolete size or loops forever.
+    #[rstest::rstest]
+    #[case((1280, 720))]
+    #[case((800, 600))]
+    fn a_late_obsolete_layout_reapplies_the_last_size_only_once(#[case] target: (u16, u16)) {
+        let mut queue = local_resize_queue();
+        let size = (800, 600);
+        queue.mark_in_flight(resize_request(1024, 768), size);
+        let latest = resize_request(target.0, target.1);
+        queue.defer(latest.clone());
+        assert_eq!(queue.timed_out_request(queue.deadline().unwrap(), size), None);
+        queue.mark_in_flight(latest.clone(), size);
+        if target != size {
+            assert!(queue.completed(target));
+        }
+        let old = (1024, 768);
+        assert!(!queue.completed(old));
+        assert_eq!(queue.pending_request(old), Some(latest.clone()));
+        queue.mark_in_flight(latest, old);
+        assert!(queue.completed(target));
+        assert!(!queue.completed(old));
+        assert!(queue.pending_request(old).is_none());
+    }
+
+    // oracle: mutant shortening a reconnect deadline or replacing a monitor topology with a window size.
+    #[test]
+    fn explicit_layouts_and_reconnecting_viewers_keep_the_full_timeout() {
+        let size = (800, 600);
+        let layout = DisplayControlMonitorLayout::new_single_primary_monitor(1280, 720, None, None).unwrap();
+        for (mut queue, first, next) in [
+            (
+                ResizeQueue::default(),
+                resize_request(1024, 768),
+                resize_request(1280, 720),
+            ),
+            (
+                local_resize_queue(),
+                resize_request(1024, 768),
+                ResizeRequest::from_layout(layout.clone()),
+            ),
+            (
+                local_resize_queue(),
+                ResizeRequest::from_layout(layout),
+                resize_request(1024, 768),
+            ),
+        ] {
+            queue.mark_in_flight(first, size);
+            let deadline = queue.deadline().unwrap();
+            queue.defer(next);
+            assert_eq!(queue.deadline(), Some(deadline));
+        }
     }
 
     // oracle: mutant treating a silent Display Control channel as an interrupted activation.

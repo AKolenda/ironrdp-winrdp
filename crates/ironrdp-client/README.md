@@ -43,6 +43,7 @@ Copy the corresponding pixels and release the lock before presenting so the sess
 
 A viewer that can scale the previous frame to the window can call `RdpClient::with_local_resize_fallback`.
 This keeps an active single-monitor session connected if the server cannot resize or ignores a request.
+If another window size is waiting after 600 ms, the client sends the latest size while the desktop is active.
 An interrupted reactivation can still require a reconnect.
 
 The optional `parallel-graphics` feature lets the session share large RemoteFX Progressive updates with up to two reusable workers.
