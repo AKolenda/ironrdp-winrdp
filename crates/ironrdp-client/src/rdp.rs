@@ -8812,7 +8812,6 @@ mod tests {
     #[cfg(feature = "rdpdr")]
     use std::collections::BTreeMap;
 
-    #[cfg(feature = "rdpdr")]
     use ironrdp_core::encode_vec;
     use ironrdp_pdu::input::fast_path::KeyboardFlags;
     #[cfg(feature = "rdpdr")]
