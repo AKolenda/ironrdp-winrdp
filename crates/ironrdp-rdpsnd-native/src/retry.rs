@@ -6,14 +6,16 @@
     )
 )]
 
+#[cfg(any(feature = "capture", feature = "__test"))]
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::sync::mpsc::SyncSender;
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::Instant;
 
 /// Wake a worker even if the selected device is absent and it is waiting to retry.
-pub fn stop(ended: &AtomicBool, handle: JoinHandle<()>) -> thread::Result<()> {
+#[cfg(any(feature = "capture", feature = "__test"))]
+pub fn stop(ended: &AtomicBool, handle: thread::JoinHandle<()>) -> thread::Result<()> {
     ended.store(true, Ordering::Release);
     handle.thread().unpark();
     handle.join()
