@@ -46,8 +46,10 @@ This keeps an active single-monitor session connected if the server cannot resiz
 If another window size is waiting after 600 ms, the client sends the latest size while the desktop is active.
 An interrupted reactivation can still require a reconnect.
 
-The optional `parallel-graphics` feature lets the session share large RemoteFX Progressive updates with up to two reusable workers.
-Small regions stay on the session thread.
+Enable `parallel-graphics` to decode large RemoteFX Progressive updates on the session thread and up to two reusable workers.
+Sessions in the same process share the workers.
+Small updates and batches that find the workers busy run on the session thread, as do updates when the pool cannot start.
+The decoder reports the first failing block in wire order, but with an executor the other tiles in that region can advance even when one block fails.
 
 The optional `entra-auth` feature provides an experimental implementation of the [MS-RDPBCGR] RDS AAD authorization-code and proof-of-possession flow.
 Call `EntraAuthorization::begin(client_id, redirect_uri, resource)` with an application client ID you are authorized to use and its registered redirect URI; there are no first-party registration defaults.
