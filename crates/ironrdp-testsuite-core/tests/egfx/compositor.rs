@@ -851,7 +851,7 @@ fn end_frame_keeps_only_paid_storage_for_a_partly_clipped_frame() {
 fn descriptor_and_snapshot_bytes_share_one_reservation() {
     let mut c = Compositor::default();
     c.reset(7, 1);
-    c.create_surface(1, 8, 1, PixelFormat::XRgb);
+    c.create_surface(1, 9, 1, PixelFormat::XRgb);
     c.map_surface(1, 0, 0);
     c.end_frame();
     drop(c.drain_output_views());
@@ -861,8 +861,8 @@ fn descriptor_and_snapshot_bytes_share_one_reservation() {
     // A third descriptor falls outside the output and must be released.
     c.apply_bitmap(1, &rect(0, 0, 3, 1), &[1; 12]);
     c.apply_bitmap(1, &rect(4, 0, 7, 1), &[2; 12]);
-    c.apply_bitmap(1, &rect(7, 0, 8, 1), &[3; 4]);
-    assert!(c.allocated_bytes() > 32 + 24);
+    c.apply_bitmap(1, &rect(8, 0, 9, 1), &[3; 4]);
+    assert!(c.allocated_bytes() > 36 + 24);
     c.end_frame();
     assert_eq!(c.allocated_bytes(), 36 + 24);
     assert!(c.committed_storage_bytes() <= 24);
@@ -903,12 +903,12 @@ fn reset_discards_the_desktop_snapshot_but_keeps_the_window() {
     assert!(c.snapshot_storage_bytes() > 0);
     c.reset(5, 4);
     assert_eq!(c.snapshot_storage_bytes(), 0);
-    assert_eq!(c.allocated_bytes(), 32 + 24);
+    assert_eq!(c.allocated_bytes(), 36 + 24);
     let windows = c.drain_window_updates();
     assert_eq!(windows.len(), 1);
     assert_eq!(windows[0].window_id, 7);
     assert_eq!(windows[0].data.len(), 24);
-    assert_eq!(c.allocated_bytes(), 32);
+    assert_eq!(c.allocated_bytes(), 36);
 }
 
 // oracle: mutant releasing a discarded frame's descriptors or snapshots from surviving cache bytes.
