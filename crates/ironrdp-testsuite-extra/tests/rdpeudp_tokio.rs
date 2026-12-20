@@ -89,7 +89,7 @@ async fn establish_loopback_pair_on(bind_addr: &str) -> (UdpTransport, UdpTransp
 }
 
 // oracle: reference On a Windows v2 link the first two ClientHello fragments needed retries
-// when sent within 1 ms of the ACK. An 8 ms gap avoided both retries.
+// when sent 1.3 ms after the ACK. An 8 ms delay avoided both retries.
 // oracle: mutant Pace all versions or choose the delay from the offered version.
 #[rstest::rstest]
 #[case::v1(UdpVersion::V1, UdpVersion::V1)]
