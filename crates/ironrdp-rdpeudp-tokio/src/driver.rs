@@ -410,7 +410,7 @@ impl<S: DatagramIo> Driver<S> {
                         debug!(?version, "RDP-UDP handshake complete");
                         self.connected_signaled = true;
                         if let Ok(mut shared) = self.shared.lock() {
-                            shared.negotiated_version = version;
+                            shared.handshake = version.map(|v| (v, tokio::time::Instant::now()));
                         }
                         self.connected_notify.notify_one();
                     }

@@ -18,7 +18,7 @@ use core::time::Duration;
 use std::sync::{Arc, Mutex};
 
 use ironrdp_rdpemt::{RdpemtErrorExt as _, TunnelConfig};
-use ironrdp_rdpeudp::pdu::V1Datagram;
+use ironrdp_rdpeudp::pdu::{UdpVersion, V1Datagram};
 use ironrdp_rdpeudp::{ConnectionConfig, RdpeudpConnection, RdpeudpErrorExt as _};
 use ironrdp_tls::{CertificateValidation, CertificateValidationCallback};
 use sha2::{Digest as _, Sha256};
@@ -486,8 +486,8 @@ impl UdpTransport {
 
     /// The RDP-UDP version the handshake settled on: version 1 or 2 for MS-RDPEUDP,
     /// version 3 for MS-RDPEUDP2.
-    pub fn negotiated_version(&self) -> Option<ironrdp_rdpeudp::pdu::UdpVersion> {
-        self.shared.lock().ok().and_then(|shared| shared.negotiated_version)
+    pub fn negotiated_version(&self) -> Option<UdpVersion> {
+        self.shared.lock().ok()?.handshake.map(|(version, _)| version)
     }
 
     /// Whether the tunnel can still deliver data: over RDP-UDP, whether the driver task runs; over a byte stream, whose
@@ -702,18 +702,26 @@ pub(crate) async fn connect_udp_with_datagram_io<S: DatagramIo>(
 
     debug!("RDPEUDP2 handshake complete, starting TLS");
 
-    // Phase 3: TLS handshake over the RDPEUDP2 stream
+    // Phase 3: TLS handshake over the reliable RDP-UDP stream
     let rdpeudp_stream = RdpeudpStream::new(Arc::clone(&shared));
-    let tls_stream = tokio::time::timeout(
-        config.tls_timeout,
+    let handshake = shared.lock().ok().and_then(|state| state.handshake);
+    let tls_stream = tokio::time::timeout(config.tls_timeout, async {
+        // On a Windows v2 link, sending both ClientHello fragments in the
+        // same burst as the final ACK cost two retransmissions. Give the
+        // peer time to process the ACK once, counting time already spent
+        // waiting for this task to run.
+        if let Some((UdpVersion::V2, ack)) = handshake {
+            tokio::time::sleep_until(ack + Duration::from_millis(8)).await;
+        }
         tls_upgrade(
             rdpeudp_stream,
             &config.server_name,
             config.tls.certificate_validation,
             config.tls.certificate_validation_callback,
             &config.tls.certificate_validation_endpoint,
-        ),
-    )
+        )
+        .await
+    })
     .await
     .map_err(|_| {
         debug!(timeout = ?config.tls_timeout, "TLS handshake timed out");
