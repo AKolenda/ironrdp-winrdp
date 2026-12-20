@@ -12,9 +12,6 @@ use tracing::{debug, info, trace, warn};
 /// How often a stream thread checks for device changes.
 pub(crate) const DEVICE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-/// Delay before a stream thread retries a device that failed to open.
-pub(crate) const DEVICE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
-
 /// Linux audio servers can choose a period longer than the whole playout
 /// target. Ask for 10 ms callbacks, keeping the device default as a fallback.
 pub(crate) fn open_stream<T, E>(
