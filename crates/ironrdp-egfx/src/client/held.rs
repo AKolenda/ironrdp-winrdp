@@ -354,6 +354,6 @@ fn is_h264_update(pdu: &GfxPdu) -> bool {
 fn ends_stream(pdu: &GfxPdu) -> bool {
     matches!(
         pdu,
-        GfxPdu::ResetGraphics(_) | GfxPdu::CreateSurface(_) | GfxPdu::DeleteSurface(_) | GfxPdu::CapabilitiesConfirm(_)
+        GfxPdu::CreateSurface(_) | GfxPdu::DeleteSurface(_) | GfxPdu::CapabilitiesConfirm(_)
     )
 }

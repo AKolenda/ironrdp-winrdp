@@ -115,6 +115,22 @@ const CASES: &[FeatureCheckCase] = &[
         },
     },
     FeatureCheckCase {
+        name: "ironrdp-rdpnano/alloc",
+        invocation: Invocation::CargoCheck {
+            package: "ironrdp-rdpnano",
+            no_default_features: true,
+            features: &[],
+        },
+    },
+    FeatureCheckCase {
+        name: "ironrdp-srtp/alloc",
+        invocation: Invocation::CargoCheck {
+            package: "ironrdp-srtp",
+            no_default_features: true,
+            features: &[],
+        },
+    },
+    FeatureCheckCase {
         name: "ironrdp-egfx/arbitrary",
         invocation: Invocation::CargoCheck {
             package: "ironrdp-egfx",

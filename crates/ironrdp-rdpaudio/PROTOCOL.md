@@ -17,7 +17,15 @@ Windows App registers the channels only when the `RedirectMultipleAudioDevices` 
 - `RDPAUDIO_OUTPUT_DATA` when audio plays on the local computer (`audiomode:i:0`),
 - `RDPAUDIO_INPUT_DATA` when microphone redirection is on (`audiocapturemode:i:1`).
 
+The setting does not remove the legacy channels: Windows App creates its `AUDIO_PLAYBACK_DVC` and `AUDIO_PLAYBACK_LOSSY_DVC` listeners whatever its value.
+With the setting on, it also sets bit `0x04000000` in the `flags` of the Client Info PDU, a bit [MS-RDPBCGR] 2.2.1.11.1.1 does not define.
+The Client Info builder of `rdclientax.dll` (`0x1803AC100`) sets it (`bts r12d, 1Ah` at `0x1803AC9E0`) when the core property `RedirectMultipleAudioDevices` is true, between the code that sets `INFO_AUDIOCAPTURE` (bit 21, `0x1803AC944`) and the code that sets `INFO_VIDEO_DISABLE` (bit 22, `0x1803ACA75`).
+The binary has no name for the bit, and no server binary was read, so that the bit tells the server the client handles these channels is inferred from the setting that sets it.
+Which channels carry a stream is the server's choice.
+
 It enumerates the endpoints once, when the session starts, with `IMMDeviceEnumerator::EnumAudioEndpoints` for active endpoints, and does not report endpoints that appear or disappear later.
+
+The IronRDP client registers the channels, and sets the bit, only when the setting is on and audio plays on the local computer or the microphone is redirected; with neither, it registers no device enumerator channel, where Windows App does.
 
 ## Device enumerator channel
 
@@ -101,6 +109,26 @@ It ignores the PDU when `BodySize` is too small or too large.
 Otherwise it looks `deviceId` up among the listed playback endpoints and switches the instance's playback to that endpoint, or ignores the PDU when the ID is unknown.
 It sends no reply.
 
+### Playback device switch
+
+Addresses below are in `rdclientax.dll` 2.0.1747.0, whose only playback implementing the switch is the `waveOut` one, `CRdpWinAudioWaveoutPlayback`.
+
+The PDU handler (`0x1804FB5B0`) passes `deviceId` to `0x1804FBE40`, which looks up the endpoint ID (`0x1804F7D70`) and calls the controller's `SetAudioPlaybackDevice` (`0x180130380`), which forwards it to the `waveOut` playback (`0x1801EB6C0`).
+That replaces the stored endpoint ID, keeping no copy of the one before, closes the `waveOut` handle (`0x1801EA1A0`) and opens it again (`0x1801E8D80`).
+
+Opening looks for the `waveOut` device whose `DRV_QUERYFUNCTIONINSTANCEID` equals the stored endpoint ID (`0x1801E9740`, `0x1806FDC80`).
+When none does, it opens `WAVE_MAPPER`, which plays on the system default device.
+
+When `waveOutOpen` fails, the instance stays without a handle.
+Each later wave block tries to open it again with the same endpoint ID, and drops its audio when that fails too (`0x1801E92A0`).
+The client never goes back to the device it played on before the switch.
+
+A failed switch is only logged (`0x1804FBE40`); nothing tells the server which device plays.
+
+While an endpoint ID is stored, a change of the system default device does not reopen the stream (`0x1801E9640`).
+
+`ironrdp-rdpsnd-native` differs: when the selected device does not open, it plays on the device it played on before the switch.
+
 ## Input data channel
 
 `RDPAUDIO_INPUT_DATA`.
@@ -125,5 +153,6 @@ It sends no reply.
 
 How Windows App maps the recorded capture endpoint to the device it opens, through a `waveIn` device lookup, was not followed further; this crate hands the endpoint to the embedder.
 
+[MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/5073f4ed-1e93-45e1-b039-6e30c385867c
 [MS-RDPEA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/bea2d5cf-e3b9-4419-92e5-0e074ff9bc5b
 [MS-RDPEAI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeai/2eb8be0c-4f17-418b-9911-edb8d2ffcde5

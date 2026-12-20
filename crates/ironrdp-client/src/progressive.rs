@@ -1,21 +1,18 @@
-//! Keep small paints on the caller and share large visible REGIONs with at
-//! most two reusable workers. Only the inverse transforms and color conversion
-//! run here. The protocol thread still updates all coefficients in wire order.
+//! Keep small regions on the caller and split large ones across at most two reusable workers.
+//! Each job owns all passes of one tile in wire order.
 
 use std::sync::OnceLock;
 
-use ironrdp_graphics::progressive::{DecodedTile, SurfaceTiles};
+use ironrdp_graphics::progressive::{TileExecutor, TileJob};
 use rayon_core::{ThreadPool, ThreadPoolBuilder};
 
 const MIN_TILES: usize = 192;
 
-pub(crate) fn render(surface: &SurfaceTiles, tiles: &mut [DecodedTile]) {
-    static POOL: OnceLock<Option<ThreadPool>> = OnceLock::new();
-    if tiles.len() < MIN_TILES {
-        return surface.reconstruct_tiles(tiles);
-    }
+pub(crate) struct TileWorkers;
 
-    let Some(pool) = POOL.get_or_init(|| {
+fn worker_pool() -> Option<&'static ThreadPool> {
+    static POOL: OnceLock<Option<ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
         let cores = std::thread::available_parallelism().ok()?.get();
         if cores < 2 {
             return None;
@@ -25,52 +22,111 @@ pub(crate) fn render(surface: &SurfaceTiles, tiles: &mut [DecodedTile]) {
             .thread_name(|index| format!("rdp-tile-{index}"))
             .build()
             .ok()
-    }) else {
-        return surface.reconstruct_tiles(tiles);
-    };
-
-    let chunk_size = tiles.len().div_ceil(pool.current_num_threads() + 1);
-    let (local, rest) = tiles.split_at_mut(chunk_size);
-    pool.in_place_scope(|scope| {
-        for chunk in rest.chunks_mut(chunk_size) {
-            scope.spawn(move |_| surface.reconstruct_tiles(chunk));
-        }
-        surface.reconstruct_tiles(local);
-    });
+    })
+    .as_ref()
 }
 
+impl TileExecutor for TileWorkers {
+    fn run(&self, jobs: &mut [TileJob<'_>]) {
+        let Some(pool) = (jobs.len() >= MIN_TILES).then(worker_pool).flatten() else {
+            jobs.iter_mut().for_each(TileJob::run);
+            return;
+        };
+
+        let chunk_size = jobs.len().div_ceil(pool.current_num_threads() + 1);
+        let (local, rest) = jobs.split_at_mut(chunk_size);
+        pool.in_place_scope(|scope| {
+            for chunk in rest.chunks_mut(chunk_size) {
+                scope.spawn(move |_| chunk.iter_mut().for_each(TileJob::run));
+            }
+            local.iter_mut().for_each(TileJob::run);
+        });
+    }
+}
+
+// Only the client has access to its private tile executor.
 #[cfg(test)]
 mod tests {
+    use ironrdp_graphics::progressive::{COEFFICIENTS_PER_COMPONENT, ProgressiveDecoder, encode_first_pass};
+    use ironrdp_pdu::codecs::rfx::RfxRectangle;
+    use ironrdp_pdu::codecs::rfx::progressive::{
+        ComponentCodecQuant, ProgressiveBlock, ProgressiveFrameBeginPdu, ProgressiveFrameEndPdu, ProgressiveRegion,
+        ProgressiveTile, TileSimple, encode_progressive_stream,
+    };
+    use rstest::rstest;
+
     use super::*;
 
-    // oracle: the serial decoder reconstructs each tile from exactly the same
-    // state. Distinct coefficients and an uneven last chunk expose reordering.
-    #[test]
-    fn rendering_matches_serial_reconstruction_at_the_threshold_and_across_chunks() {
-        let mut surface = SurfaceTiles::new(1024, 832, false).unwrap();
-        for count in [1, MIN_TILES - 1, MIN_TILES, MIN_TILES + 1] {
-            let mut tiles = Vec::with_capacity(count);
-            for i in 0..u16::try_from(count).unwrap() {
-                let (x_idx, y_idx) = (i % 16, i / 16);
-                let state = surface.get_or_create(x_idx, y_idx).unwrap();
-                state.use_reduce_extrapolate = i % 2 == 1;
-                state.coefficients[0][4095] = i16::try_from(i).unwrap() - 90;
-                tiles.push(DecodedTile {
-                    x_idx,
-                    y_idx,
-                    pixels: Vec::new(),
-                    update_rectangles: Vec::new(),
-                });
-            }
-            render(&surface, &mut tiles);
-            let mut expected = vec![0; 64 * 64 * 4];
-            for tile in tiles {
-                surface
-                    .get(tile.x_idx, tile.y_idx)
-                    .unwrap()
-                    .reconstruct_to_rgba(&mut expected);
-                assert_eq!(tile.pixels, expected);
-            }
+    fn component(sample: i16) -> Vec<u8> {
+        let mut samples = [sample; COEFFICIENTS_PER_COMPONENT];
+        let mut bytes = vec![0; 8192];
+        let lossless = ComponentCodecQuant::LOSSLESS;
+        let len = encode_first_pass(&mut samples, &mut bytes, &lossless, &lossless, false).unwrap();
+        bytes.truncate(len);
+        bytes
+    }
+
+    // oracle: mutant a worker swaps pixels or clipped rectangles across a chunk boundary.
+    #[rstest]
+    #[case(1)]
+    #[case(MIN_TILES - 1)]
+    #[case(MIN_TILES)]
+    #[case(MIN_TILES + 1)]
+    fn worker_tiles_match_serial_decoding(#[case] count: usize) {
+        let levels = (-4..=4).map(|i| component(i * 24)).collect::<Vec<_>>();
+        let tiles = (0..u16::try_from(count).unwrap())
+            .map(|i| {
+                ProgressiveTile::Simple(TileSimple {
+                    quant_idx_y: 0,
+                    quant_idx_cb: 0,
+                    quant_idx_cr: 0,
+                    x_idx: i % 16,
+                    y_idx: i / 16,
+                    flags: 0,
+                    y_data: &levels[usize::from(i) % levels.len()],
+                    cb_data: &levels[4],
+                    cr_data: &levels[4],
+                    tail_data: &[],
+                })
+            })
+            .collect();
+        let stream = encode_progressive_stream(&[
+            ProgressiveBlock::FrameBegin(ProgressiveFrameBeginPdu {
+                frame_index: 0,
+                region_count: 1,
+            }),
+            ProgressiveBlock::Region(ProgressiveRegion {
+                tile_size: 64,
+                rects: vec![RfxRectangle {
+                    x: 7,
+                    y: 3,
+                    width: 1015,
+                    height: 828,
+                }],
+                quant_vals: vec![ComponentCodecQuant::LOSSLESS],
+                quant_prog_vals: vec![],
+                flags: 0,
+                tiles,
+            }),
+            ProgressiveBlock::FrameEnd(ProgressiveFrameEndPdu),
+        ])
+        .unwrap();
+        let expected = ProgressiveDecoder::new()
+            .decode_bitmap(1, 0, 1024, 832, &stream)
+            .unwrap();
+        let actual = ProgressiveDecoder::with_executor(Box::new(TileWorkers))
+            .decode_bitmap(1, 0, 1024, 832, &stream)
+            .unwrap();
+
+        assert_eq!(expected.len(), count);
+        assert_eq!(actual.len(), count);
+        if count > 1 {
+            assert_ne!(expected[0].pixels, expected[1].pixels);
+        }
+        for (tile, reference) in actual.iter().zip(expected) {
+            assert_eq!((tile.x_idx, tile.y_idx), (reference.x_idx, reference.y_idx));
+            assert_eq!(tile.update_rectangles, reference.update_rectangles);
+            assert_eq!(tile.pixels, reference.pixels);
         }
     }
 }

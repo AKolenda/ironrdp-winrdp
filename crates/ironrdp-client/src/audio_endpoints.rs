@@ -9,8 +9,10 @@ use std::sync::Arc;
 use ironrdp_dvc::{DrdynvcClient, DvcChannelListener, DvcClientProcessor, DynamicChannelId};
 use ironrdp_rdpaudio::{AudioEndpointConfig, AudioEndpointRedirection};
 use ironrdp_rdpsnd::pdu::QualityMode;
+use ironrdp_rdpsnd_native::RdpeaiCaptureBackend;
 use ironrdp_rdpsnd_native::capture::CaptureConfig;
-use ironrdp_rdpsnd_native::endpoints::{NativeCaptureEndpoint, NativeEndpointProvider, NativePlaybackEndpoint};
+use ironrdp_rdpsnd_native::cpal::RdpsndBackend;
+use ironrdp_rdpsnd_native::endpoints::NativeEndpointProvider;
 
 use crate::audio::control::AudioControlChannel;
 use crate::audio::{AudioConfig, AudioInputQueue};
@@ -45,10 +47,10 @@ pub(crate) fn attach(
     directions: (bool, bool),
     quality_mode: QualityMode,
     queue: &Arc<AudioInputQueue>,
-) -> DrdynvcClient {
+) -> (DrdynvcClient, bool) {
     let (playback, capture) = directions;
     if !config.enabled || !(playback || capture) {
-        return drdynvc;
+        return (drdynvc, false);
     }
     let redirection = AudioEndpointRedirection::new(
         AudioEndpointConfig {
@@ -68,7 +70,7 @@ pub(crate) fn attach(
         let playback_config = audio.playback();
         drdynvc = drdynvc.with_dynamic_channel_factory(ironrdp_rdpaudio::output::CHANNEL_NAME, move || {
             output
-                .output_data_channel(Box::new(NativePlaybackEndpoint::new(playback_config.clone())))
+                .output_data_channel(Box::new(RdpsndBackend::with_config(playback_config.clone())))
                 .with_quality_mode(quality_mode)
                 .with_clock(crate::audio::clock())
         });
@@ -80,7 +82,7 @@ pub(crate) fn attach(
             redirection,
         });
     }
-    drdynvc
+    (drdynvc, true)
 }
 
 struct EnumeratorListener {
@@ -127,7 +129,7 @@ impl DvcChannelListener for EndpointInputListener {
     }
 
     fn create(&mut self, channel_id: DynamicChannelId) -> Option<Box<dyn DvcClientProcessor>> {
-        let endpoint = NativeCaptureEndpoint::new(self.config.clone());
+        let endpoint = RdpeaiCaptureBackend::with_config(self.config.clone());
         let stop = endpoint.stop_signal();
         let channel = AudioControlChannel::endpoint(
             channel_id,
@@ -214,7 +216,7 @@ mod tests {
     fn endpoints_require_opt_in_and_permission_for_each_direction() {
         for enabled in [false, true] {
             for directions in [(false, false), (true, false), (false, true), (true, true)] {
-                let client = attach(
+                let (client, redirected) = attach(
                     DrdynvcClient::new(),
                     AudioEndpointsConfig {
                         enabled,
@@ -225,6 +227,7 @@ mod tests {
                     QualityMode::Dynamic,
                     &Arc::default(),
                 );
+                assert_eq!(redirected, enabled && (directions.0 || directions.1));
                 assert_eq!(
                     client.has_channel_name(ironrdp_rdpaudio::input::CHANNEL_NAME),
                     enabled && directions.1

@@ -3,8 +3,9 @@
 Tokio driver wiring the RDP-UDP transport, TLS and the multitransport tunnel
 into a usable async transport.
 
-The client path implements reliable RDP-UDP2 only.
-Legacy RDP-UDP v1/v2 data transfer, lossy RDP-UDP-L, FEC, and DTLS are not implemented.
+The client supports reliable RDP-UDP versions 1 and 2 (MS-RDPEUDP) and version 3 (MS-RDPEUDP2).
+Call `UdpTransport::negotiated_version` to check which version the handshake selected.
+Lossy RDP-UDP-L, FEC and DTLS are not implemented.
 
 The default `connect_udp` path remains direct UDP and is unchanged.
 The optional `ice` feature adds UDP ICE candidate gathering, connectivity checks, nominated-pair selection, and UDP TURN relay support beneath the existing RDPEUDP2 + TLS + RDPEMT transport.
@@ -18,6 +19,9 @@ Gathering is limited to 8 ICE servers and retains at most 64 candidates, and eac
 Over a TURN relay candidate, the outer network path must carry the 1232-byte RDPEUDP2 SYN datagram plus TURN encapsulation overhead, and server-side TURN allocations expire at their server-assigned lifetime after local shutdown.
 The relay-only integration test uses a local UDP TURN fixture and verifies an RDPEUDP2 transfer over a nominated relay-to-relay pair.
 Interoperability with a deployed TURN service has not been validated.
+
+`connect_tunnel_over_stream` and `accept_tunnel_over_stream` run the same TLS and tunnel layers over any byte stream the caller already opened, such as the AVD Nano side transport's stream.
+Set `StreamTunnelConfig::main_server_certificate` to require the certificate of the main transport, as the Windows App client does on the side transport.
 
 For a one-shot STUN probe, use `query_server_reflexive_address` and pass the same bound socket to `connect_udp_with_socket`.
 The probe sends one request without retransmission and reports a mapping, not proof that a remote peer can reach that address through its NAT.

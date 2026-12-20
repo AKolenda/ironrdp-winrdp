@@ -64,7 +64,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use ironrdp_core::{Decode as _, MonotonicInstant, ReadCursor, impl_as_any};
 use ironrdp_dvc::{DvcClientProcessor, DvcMessage, DvcProcessor};
 use ironrdp_graphics::clearcodec::ClearCodecDecoder;
-use ironrdp_graphics::progressive::{DecodedTile, ProgressiveDecoder, SurfaceTiles, TILE_BYTES_PER_PIXEL, TILE_DIM};
+use ironrdp_graphics::progressive::{ProgressiveDecoder, TILE_BYTES_PER_PIXEL, TILE_DIM, TileExecutor};
 use ironrdp_graphics::rdp6::BitmapStreamDecoder;
 use ironrdp_graphics::rectangle_processing::Region;
 use ironrdp_graphics::rfx::{self, MessageDecoder as RfxMessageDecoder, TileDecoder as RfxTileDecoder};
@@ -500,7 +500,6 @@ pub struct GraphicsPipelineClient {
     clearcodec_decoder: Option<ClearCodecDecoder>,
     planar_decoder: BitmapStreamDecoder,
     progressive_decoder: ProgressiveDecoder,
-    progressive_renderer: fn(&SurfaceTiles, &mut [DecodedTile]),
     rfx_decoder: RfxMessageDecoder,
     rfx_tiles: RfxTileDecoder,
     /// Lifetime decode failures, used to throttle diagnostics.
@@ -561,7 +560,6 @@ impl GraphicsPipelineClient {
             clearcodec_decoder: None,
             planar_decoder: BitmapStreamDecoder::default(),
             progressive_decoder: ProgressiveDecoder::new(),
-            progressive_renderer: SurfaceTiles::reconstruct_tiles,
             rfx_decoder: RfxMessageDecoder::new(),
             rfx_tiles: RfxTileDecoder::new(),
             dropped_updates: 0,
@@ -601,6 +599,16 @@ impl GraphicsPipelineClient {
         self
     }
 
+    /// Run RemoteFX Progressive tile decoding with `executor`.
+    ///
+    /// By default, tiles in a REGION are decoded in order on the calling thread.
+    /// The executor is preserved across in-channel protocol resets.
+    #[must_use]
+    pub fn with_progressive_tile_executor(mut self, executor: Box<dyn TileExecutor>) -> Self {
+        self.progressive_decoder = ProgressiveDecoder::with_executor(executor);
+        self
+    }
+
     /// Decode each surface's H.264 with its own decoder, creating them with `factory`.
     ///
     /// A server can encode each surface as an H.264 stream of its own.
@@ -609,7 +617,8 @@ impl GraphicsPipelineClient {
     /// With a factory, the decoder passed to [`Self::new`] serves the first surface to send H.264, so a session with
     /// one such surface creates nothing more.
     /// Each other surface gets a decoder when its first update arrives and keeps it until its stream ends.
-    /// A stream ends when the surface is deleted or created again, or on `ResetGraphics` or a protocol reset.
+    /// A stream ends when the surface is deleted or created again, or on a protocol reset; it outlives a
+    /// `ResetGraphics`, as the surface does.
     /// The factory goes unused when [`Self::new`] got no decoder.
     /// Its decoders must match the one passed to [`Self::new`] in [`H264Decoder::supports_yuv420`] and
     /// [`H264Decoder::submit_returns_yuv420`], because that decoder alone decides whether AVC444 is advertised and
@@ -622,15 +631,6 @@ impl GraphicsPipelineClient {
     #[must_use]
     pub fn with_h264_decoder_factory(mut self, factory: DecoderFactory) -> Self {
         self.h264_decoder_factory = Some(factory);
-        self
-    }
-
-    /// Override how visible Progressive tiles are rendered, for example to use
-    /// a worker pool. The renderer must reconstruct the complete slice before
-    /// returning, as in [`ProgressiveDecoder::decode_bitmap_with_renderer`].
-    #[must_use]
-    pub fn with_progressive_renderer(mut self, render: fn(&SurfaceTiles, &mut [DecodedTile])) -> Self {
-        self.progressive_renderer = render;
         self
     }
 
@@ -727,7 +727,7 @@ impl GraphicsPipelineClient {
         // A full channel reset restarts codec contexts, unlike the output-only ResetGraphics PDU.
         self.clearcodec_decoder = None;
         self.planar_decoder = BitmapStreamDecoder::default();
-        self.progressive_decoder = ProgressiveDecoder::new();
+        self.progressive_decoder.clear();
         self.end_h264_streams();
         self.current_frame_id = None;
         // Windows restarts its sent-frame count and rejects ACK counts greater than that value.
@@ -1274,10 +1274,8 @@ impl GraphicsPipelineClient {
     fn handle_reset_graphics(&mut self, width: u32, height: u32) -> PduResult<()> {
         let output_size = Compositor::materializable_output_size(width, height);
 
-        // Per spec, ResetGraphics implicitly destroys all surfaces
-        self.surfaces.clear();
-        // The compositor reset below recomputes its budget without them.
-        self.avc444_frames.clear();
+        // Surfaces outlive a reset, as `Compositor::reset` explains, and so does each one's H.264
+        // stream: its decoder and AVC444 picture, which the server's next update continues.
         self.compositor.reset(width, height);
         self.pending_output_reset = output_size;
 
@@ -1288,8 +1286,6 @@ impl GraphicsPipelineClient {
         // ResetGraphics, and a ResetGraphics does not re-negotiate capabilities.
         self.current_frame_id = None;
 
-        // Reset decoder state for new stream
-        self.end_h264_streams();
         // The Progressive decoder is deliberately NOT reset here either. Its context lifetime
         // is driven by DeleteEncodingContext and DeleteSurface; MS-RDPEGFX 3.3.5.14 only
         // resizes the Graphics Output Buffer. Dropping it here would discard the tile state
@@ -1332,7 +1328,7 @@ impl GraphicsPipelineClient {
         debug!(surface_id, width, height, ?pixel_format, "Surface created");
         self.end_h264_stream(surface_id);
         self.release_avc444_frame(surface_id);
-        self.compositor.create_surface(surface_id, width, height);
+        self.compositor.create_surface(surface_id, width, height, pixel_format);
         self.handler.on_surface_created(&surface);
         self.surfaces.insert(surface_id, surface);
     }
@@ -1361,7 +1357,7 @@ impl GraphicsPipelineClient {
         }
     }
 
-    /// Ends every surface's H.264 stream, for when the client has dropped all its surfaces.
+    /// Ends every surface's H.264 stream, for a protocol reset, which drops every surface.
     fn end_h264_streams(&mut self) {
         if let Some(decoder) = self.h264_decoder.as_mut() {
             decoder.reset();
@@ -1401,7 +1397,7 @@ impl GraphicsPipelineClient {
 
     fn release_avc444_frame(&mut self, surface_id: u16) {
         if let Some(frame) = self.avc444_frames.remove(&surface_id) {
-            self.compositor.release(frame.allocated_bytes());
+            self.compositor.release_reservation(frame.allocated_bytes());
         }
     }
 
@@ -1544,13 +1540,12 @@ impl GraphicsPipelineClient {
             return Ok(());
         }
 
-        let tiles = match self.progressive_decoder.decode_bitmap_with_renderer(
+        let tiles = match self.progressive_decoder.decode_bitmap(
             pdu.surface_id,
             pdu.codec_context_id,
             surface_width,
             surface_height,
             &pdu.bitmap_data,
-            self.progressive_renderer,
         ) {
             Ok(tiles) => tiles,
             Err(error) => {
@@ -3242,7 +3237,7 @@ mod tests {
     }
 
     #[test]
-    fn reset_graphics_clears_surfaces_and_frame_tracking() {
+    fn reset_graphics_keeps_surfaces_and_clears_frame_tracking() {
         let mut client = GraphicsPipelineClient::new(Box::new(TestHandler), None);
 
         let _ = client.handle_pdu(GfxPdu::CreateSurface(crate::pdu::CreateSurfacePdu {
@@ -3271,7 +3266,9 @@ mod tests {
             monitors: vec![],
         }));
 
-        assert!(client.surfaces.is_empty(), "surfaces should be cleared");
+        // oracle: spec MS-RDPEGFX §3.3.5.14 (a reset resizes only the Graphics Output Buffer)
+        // oracle: reference FreeRDP/FreeRDP@23aa571c67f5:libfreerdp/gdi/gfx.c gdi_ResetGraphics keeps every surface
+        assert_eq!(client.surfaces.len(), 1, "a surface outlives the reset");
         assert!(client.current_frame_id.is_none(), "frame_id should be reset");
     }
 
@@ -3373,9 +3370,11 @@ mod tests {
                 .is_err(),
             "an output over the memory budget must be rejected before framebuffer allocation"
         );
+        // oracle: spec MS-RDPEGFX §3.3.5.14 (a reset resizes only the Graphics Output Buffer)
+        // oracle: reference FreeRDP/FreeRDP@23aa571c67f5:libfreerdp/gdi/gfx.c gdi_ResetGraphics keeps every surface
         assert!(
-            client.get_surface(7).is_none(),
-            "ResetGraphics destroys prior surfaces even when its output extent is rejected"
+            client.get_surface(7).is_some(),
+            "a rejected ResetGraphics leaves the surfaces as they were"
         );
         assert!(
             client
@@ -4579,5 +4578,87 @@ mod tests {
         assert_eq!(ack.frame_id, 7);
         assert_eq!(ack.total_frames_decoded, 4);
         assert_eq!(ack.queue_depth, QueueDepth::Unavailable);
+    }
+
+    // oracle: mutant the executor not given to the Progressive decoder, or lost when the protocol is reset
+    #[test]
+    fn progressive_tile_executor_runs_and_survives_protocol_reset() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        use ironrdp_graphics::progressive::TileJob;
+
+        use crate::pdu::{CapabilitiesConfirmPdu, Codec2Type, CreateSurfacePdu};
+
+        struct CountingExecutor(Arc<AtomicUsize>);
+
+        impl TileExecutor for CountingExecutor {
+            fn run(&self, jobs: &mut [TileJob<'_>]) {
+                self.0.fetch_add(jobs.len(), Ordering::Relaxed);
+                for job in jobs {
+                    job.run();
+                }
+            }
+        }
+
+        let runs = Arc::new(AtomicUsize::new(0));
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let mut client = GraphicsPipelineClient::new(
+            Box::new(CapturingHandler {
+                updates: Arc::clone(&updates),
+                unhandled: Arc::new(Mutex::new(0)),
+            }),
+            None,
+        )
+        .with_progressive_tile_executor(Box::new(CountingExecutor(Arc::clone(&runs))));
+
+        let process = |client: &mut GraphicsPipelineClient, pdu: &GfxPdu| {
+            let bytes = ironrdp_core::encode_vec(pdu).unwrap();
+            client.process(0, &zgfx::wrap_uncompressed(&bytes)).unwrap();
+        };
+        let confirm = GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(&CapabilitySet::V10_7 {
+            flags: CapabilitiesV107Flags::empty(),
+        }));
+        let create = GfxPdu::CreateSurface(CreateSurfacePdu {
+            surface_id: 1,
+            width: 64,
+            height: 64,
+            pixel_format: PixelFormat::XRgb,
+        });
+        let wire = |bitmap_data| {
+            GfxPdu::WireToSurface2(WireToSurface2Pdu {
+                surface_id: 1,
+                codec_id: Codec2Type::RemoteFxProgressive,
+                codec_context_id: 7,
+                pixel_format: PixelFormat::XRgb,
+                bitmap_data,
+            })
+        };
+
+        let seed = wire(progressive_tile_stream(0, 0, rect(0, 0, 64, 64), 0));
+        for pdu in [&confirm, &create, &seed] {
+            process(&mut client, pdu);
+        }
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+        assert_eq!(updates.lock().unwrap().len(), 1);
+
+        assert!(client.request_protocol_reset().is_some());
+        for pdu in [&confirm, &create] {
+            process(&mut client, pdu);
+        }
+        // The reset discards the sub-band reference of the seeded tile, so a difference tile is dropped,
+        // and the executor still runs its job.
+        process(
+            &mut client,
+            &wire(progressive_tile_stream(0, 0, rect(0, 0, 64, 64), TILE_FLAG_DIFFERENCE)),
+        );
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
+        // oracle: spec MS-RDPEGFX §3.3.5.19 (reset clears codec and tile contexts in §3.3.1.1-3.3.1.2, so the difference tile produces no update)
+        assert_eq!(updates.lock().unwrap().len(), 1);
+        // oracle: mutant client failing to count the unreferenced post-reset difference tile as a dropped update
+        assert_eq!(client.dropped_updates(), 1);
+
+        process(&mut client, &seed);
+        assert_eq!(runs.load(Ordering::Relaxed), 3);
+        assert_eq!(updates.lock().unwrap().len(), 2);
     }
 }
