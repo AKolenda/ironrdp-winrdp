@@ -3357,45 +3357,42 @@ impl ironrdp_dvc::DvcChannelListener for DvcPipeProxyListener {
     }
 }
 
-/// A native session with a software compositor but no H.264 decoder can
-/// negotiate newer EGFX versions by explicitly declining AVC. Version 10.1
-/// has no such flag. Keep 8.1 and 8.0 available to older servers.
-struct NonAvcGraphics;
+/// The graphics capabilities of a native session, whose software compositor needs no small cache:
+/// it grows its bitmap cache on demand up to the negotiated limit.
+struct NativeGraphics {
+    /// Without an H.264 decoder, the newer versions are still offered by explicitly declining AVC.
+    /// Version 10.1 has no such flag, and 8.1 and 8.0 stay available to older servers.
+    avc: bool,
+}
 
-impl GraphicsPipelineHandler for NonAvcGraphics {
+impl GraphicsPipelineHandler for NativeGraphics {
     fn capabilities(&self) -> Vec<ironrdp_egfx::pdu::CapabilitySet> {
         use ironrdp_egfx::pdu::{
             CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags,
             CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet,
         };
 
-        // The compositor grows its bitmap cache on demand up to the negotiated
-        // limit. No SMALL_CACHE request is needed on these clients.
+        let mut v10 = CapabilitiesV10Flags::empty();
+        let mut v103 = CapabilitiesV103Flags::empty();
+        let mut v104 = CapabilitiesV104Flags::empty();
+        let mut v107 = CapabilitiesV107Flags::empty();
+        v10.set(CapabilitiesV10Flags::AVC_DISABLED, !self.avc);
+        v103.set(CapabilitiesV103Flags::AVC_DISABLED, !self.avc);
+        v104.set(CapabilitiesV104Flags::AVC_DISABLED, !self.avc);
+        v107.set(CapabilitiesV107Flags::AVC_DISABLED, !self.avc);
+        let mut v81 = CapabilitiesV81Flags::empty();
+        v81.set(CapabilitiesV81Flags::AVC420_ENABLED, self.avc);
+        // The client drops the sets its decoder cannot honor, such as 10.1 without one.
         vec![
-            CapabilitySet::V10_7 {
-                flags: CapabilitiesV107Flags::AVC_DISABLED,
-            },
-            CapabilitySet::V10_6 {
-                flags: CapabilitiesV104Flags::AVC_DISABLED,
-            },
-            CapabilitySet::V10_5 {
-                flags: CapabilitiesV104Flags::AVC_DISABLED,
-            },
-            CapabilitySet::V10_4 {
-                flags: CapabilitiesV104Flags::AVC_DISABLED,
-            },
-            CapabilitySet::V10_3 {
-                flags: CapabilitiesV103Flags::AVC_DISABLED,
-            },
-            CapabilitySet::V10_2 {
-                flags: CapabilitiesV10Flags::AVC_DISABLED,
-            },
-            CapabilitySet::V10 {
-                flags: CapabilitiesV10Flags::AVC_DISABLED,
-            },
-            CapabilitySet::V8_1 {
-                flags: CapabilitiesV81Flags::empty(),
-            },
+            CapabilitySet::V10_7 { flags: v107 },
+            CapabilitySet::V10_6 { flags: v104 },
+            CapabilitySet::V10_5 { flags: v104 },
+            CapabilitySet::V10_4 { flags: v104 },
+            CapabilitySet::V10_3 { flags: v103 },
+            CapabilitySet::V10_2 { flags: v10 },
+            CapabilitySet::V10_1,
+            CapabilitySet::V10 { flags: v10 },
+            CapabilitySet::V8_1 { flags: v81 },
             CapabilitySet::V8 {
                 flags: CapabilitiesV8Flags::empty(),
             },
@@ -3466,9 +3463,6 @@ fn build_connector(
     // only when it returns YUV planes. The decoder starts during the connection sequence
     // and is awaited when the graphics channel opens, so a slow start does not delay
     // connecting.
-    struct EgfxHandler;
-    impl GraphicsPipelineHandler for EgfxHandler {}
-
     let h264_decoders = config
         .channels
         .h264_decoder
@@ -3485,12 +3479,10 @@ fn build_connector(
             RdpInputProtocolVersion::V300,
         ))
         .with_dynamic_channel({
-            let handler: Box<dyn GraphicsPipelineHandler> = if h264_decoder.is_some() {
-                Box::new(EgfxHandler)
-            } else {
-                Box::new(NonAvcGraphics)
+            let handler = NativeGraphics {
+                avc: h264_decoder.is_some(),
             };
-            let mut egfx = GraphicsPipelineClient::new(handler, h264_decoder);
+            let mut egfx = GraphicsPipelineClient::new(Box::new(handler), h264_decoder);
             #[cfg(feature = "parallel-graphics")]
             if config.parallel_graphics_enabled() {
                 egfx = egfx.with_progressive_tile_executor(Box::new(crate::progressive::TileWorkers));
@@ -9167,7 +9159,7 @@ mod tests {
         use ironrdp_dvc::DvcProcessor as _;
         use ironrdp_egfx::pdu::{CapabilitiesV107Flags, CapabilitySet, CapabilityVersion, GfxPdu};
 
-        let mut graphics = GraphicsPipelineClient::new(Box::new(NonAvcGraphics), None);
+        let mut graphics = GraphicsPipelineClient::new(Box::new(NativeGraphics { avc: false }), None);
         let messages = graphics.start(1).unwrap();
         let bytes = encode_vec(messages[0].as_ref()).unwrap();
         let GfxPdu::CapabilitiesAdvertise(offer) = ironrdp_core::decode::<GfxPdu>(&bytes).unwrap() else {
@@ -9180,6 +9172,20 @@ mod tests {
         assert!(!versions.contains(&CapabilityVersion::V10_1));
         assert!(
             matches!(offer.0[0].parsed().unwrap(), Some(CapabilitySet::V10_7 {flags}) if flags == CapabilitiesV107Flags::AVC_DISABLED)
+        );
+    }
+
+    // oracle: MS-RDPEGFX 2.2.3, where these sets offer H.264 unless AVC_DISABLED is set.
+    #[test]
+    fn a_decoder_offers_avc_with_the_full_cache() {
+        use ironrdp_egfx::pdu::{CapabilitiesV81Flags, CapabilitiesV107Flags, CapabilitySet};
+
+        let offer = NativeGraphics { avc: true }.capabilities();
+        assert!(matches!(offer[0], CapabilitySet::V10_7 { flags } if flags == CapabilitiesV107Flags::empty()));
+        assert!(
+            offer.iter().any(
+                |set| matches!(set, CapabilitySet::V8_1 { flags } if *flags == CapabilitiesV81Flags::AVC420_ENABLED)
+            )
         );
     }
 
