@@ -861,6 +861,10 @@ impl References {
         let Some(&latest) = self.pictures.last() else {
             return;
         };
+        if 0 < missing {
+            // The inferred pictures are references, so the next one counts from the last of them (7.4.3).
+            self.previous_reference_frame_num = u16::try_from((current - 1).rem_euclid(max)).unwrap_or_default();
+        }
         // Only the last pictures of a long gap survive the sliding window.
         let kept = missing.min(i32::from(sps.max_references.max(1)));
         for back in (1..=kept).rev() {
@@ -1166,5 +1170,17 @@ mod tests {
         references.begin(&sps(), &after_gap).unwrap();
         let numbers: Vec<_> = references.pictures().iter().map(|r| (r.frame_num, r.surface)).collect();
         assert_eq!(numbers, [(0, 1), (1, 1), (2, 1)]);
+    }
+
+    #[test]
+    fn a_gap_before_a_picture_nothing_refers_to_is_filled_once() {
+        let mut references = References::default();
+        decode(&mut references, &slice(0, KEY_FRAME), 10);
+        decode(&mut references, &slice(1, ReferenceMarking::SlidingWindow), 11);
+        decode(&mut references, &slice(3, ReferenceMarking::None), 12);
+        let next = slice(3, ReferenceMarking::SlidingWindow);
+        references.begin(&sps(), &next).unwrap();
+        let numbers: Vec<_> = references.pictures().iter().map(|r| (r.frame_num, r.surface)).collect();
+        assert_eq!(numbers, [(0, 10), (1, 11), (2, 11)]);
     }
 }
