@@ -1,4 +1,5 @@
 use ironrdp_egfx::decode::{DecodedFrame, Yuv420Frame};
+use ironrdp_pdu::geometry::ExclusiveRectangle;
 
 #[test]
 fn getters_return_constructor_inputs() {
@@ -120,4 +121,82 @@ fn refill_rejecting_planes_leaves_the_picture_unchanged() {
 
     assert_eq!((frame.width(), frame.height()), (4, 2));
     assert_eq!(frame.luma_row(1).expect("row"), &[10; 4]);
+}
+
+/// The reverse transform of MS-RDPEGFX 3.3.8.3.1, straight from its matrix.
+fn reference_rgba(y: u8, u: u8, v: u8) -> [u8; 4] {
+    let (y, u, v) = (i32::from(y), i32::from(u) - 128, i32::from(v) - 128);
+    let channel = |value: i32| u8::try_from((value >> 8).clamp(0, 255)).unwrap();
+    [
+        channel(256 * y + 403 * v),
+        channel(256 * y - 48 * u - 120 * v),
+        channel(256 * y + 475 * u),
+        0xFF,
+    ]
+}
+
+// oracle: the transform applied to each pixel alone, for every row length and start a vectorized step can get wrong
+#[test]
+fn yuv420_regions_convert_like_single_pixels() {
+    let (width, height) = (53u16, 5u16);
+    let (columns, rows) = (usize::from(width), usize::from(height));
+    let (chroma_columns, chroma_rows) = (columns.div_ceil(2), rows.div_ceil(2));
+    let noise = |length: usize, factor: usize| -> Vec<u8> {
+        (0..length)
+            .map(|index| u8::try_from(index * factor % 256).unwrap())
+            .collect()
+    };
+    let y = noise(columns * rows, 97);
+    let u = noise(chroma_columns * chroma_rows, 151);
+    let v = noise(chroma_columns * chroma_rows, 211);
+    let picture = Yuv420Frame::new(width, height, y.clone(), columns, u.clone(), v.clone(), chroma_columns).unwrap();
+
+    let mut converted = vec![1; 7];
+    for left in 0..width {
+        for right in left..=width {
+            let region = ExclusiveRectangle {
+                left,
+                top: 1,
+                right,
+                bottom: height,
+            };
+            picture.region_to_rgba_into(&region, &mut converted);
+            let expected: Vec<u8> = (1..rows)
+                .flat_map(|row| (usize::from(left)..usize::from(right)).map(move |column| (row, column)))
+                .flat_map(|(row, column)| {
+                    let chroma = row / 2 * chroma_columns + column / 2;
+                    reference_rgba(y[row * columns + column], u[chroma], v[chroma])
+                })
+                .collect();
+            assert_eq!(converted, expected, "columns {left}..{right}");
+        }
+    }
+    assert_eq!(picture.to_rgba().data().len(), columns * rows * 4);
+}
+
+// oracle: mutant NV12 planes accepted that are narrower or shorter than the picture
+#[test]
+fn nv12_planes_are_split_and_checked() {
+    let mut picture = Yuv420Frame::default();
+    let luma = [1, 2, 3, 0, 4, 5, 6];
+    let chroma = [10, 20, 11, 21];
+    picture.refill_from_nv12(3, 2, &luma, 4, &chroma, 4).unwrap();
+    assert_eq!(picture.luma_row(0), Some(&[1, 2, 3][..]));
+    assert_eq!(picture.luma_row(1), Some(&[4, 5, 6][..]));
+    assert_eq!(picture.u_row(0), Some(&[10, 11][..]));
+    assert_eq!(picture.v_row(0), Some(&[20, 21][..]));
+
+    for (luma, luma_stride, chroma, chroma_stride) in [
+        (&luma[..6], 4, &chroma[..], 4),
+        (&luma[..], 2, &chroma[..], 4),
+        (&luma[..], 4, &chroma[..3], 4),
+        (&luma[..], 4, &chroma[..], 3),
+    ] {
+        assert!(
+            picture
+                .refill_from_nv12(3, 2, luma, luma_stride, chroma, chroma_stride)
+                .is_err()
+        );
+    }
+    assert_eq!(picture.width(), 3, "a rejected picture leaves the last one");
 }

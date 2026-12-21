@@ -474,6 +474,56 @@ pub(crate) fn yuv_to_rgba(y: u8, u: u8, v: u8) -> [u8; 4] {
     ]
 }
 
+/// Converts a row of a YUV 4:2:0 picture like [`yuv_to_rgba`], where each chroma sample serves two pixels.
+///
+/// `starts_odd` is set when the first pixel is the second one of its chroma sample.
+///
+/// Luma has the factor 256 in the transform, so dividing by it leaves an exact sum of luma and a chroma term.
+/// Steps of a fixed size let the compiler use vector instructions for the rest.
+pub(crate) fn yuv420_row_to_rgba(y: &[u8], starts_odd: bool, u: &[u8], v: &[u8], rgba: &mut [u8]) {
+    const PAIRS: usize = 8;
+
+    let odd = usize::from(starts_odd && !y.is_empty());
+    let (first_y, y) = y.split_at(odd);
+    let (first_rgba, rgba) = rgba.split_at_mut(odd * 4);
+    if let ([y], [u, ..], [v, ..]) = (first_y, u, v) {
+        first_rgba.copy_from_slice(&yuv_to_rgba(*y, *u, *v));
+    }
+    let (u, v) = (u.get(odd..).unwrap_or_default(), v.get(odd..).unwrap_or_default());
+
+    // INVARIANT: the chroma rows cover the luma row, so each full step has its chroma samples.
+    let steps = y
+        .chunks_exact(2 * PAIRS)
+        .zip(u.chunks_exact(PAIRS).zip(v.chunks_exact(PAIRS)))
+        .zip(rgba.chunks_exact_mut(8 * PAIRS));
+    for ((y, (u, v)), out) in steps {
+        let (mut red, mut green, mut blue) = ([0; 2 * PAIRS], [0; 2 * PAIRS], [0; 2 * PAIRS]);
+        for pair in 0..PAIRS {
+            let (u, v) = (i32::from(u[pair]) - 128, i32::from(v[pair]) - 128);
+            let terms = [(403 * v) >> 8, (-48 * u - 120 * v) >> 8, (475 * u) >> 8];
+            [red[2 * pair], green[2 * pair], blue[2 * pair]] = terms;
+            [red[2 * pair + 1], green[2 * pair + 1], blue[2 * pair + 1]] = terms;
+        }
+        let mut pixels = [0; 2 * PAIRS];
+        for (index, pixel) in pixels.iter_mut().enumerate() {
+            let y = i32::from(y[index]);
+            let channel = |term: i32| (y + term).clamp(0, 255);
+            *pixel = channel(red[index]) | (channel(green[index]) << 8) | (channel(blue[index]) << 16) | (0xFF << 24);
+        }
+        for (out, pixel) in out.chunks_exact_mut(4).zip(pixels) {
+            out.copy_from_slice(&pixel.to_le_bytes());
+        }
+    }
+    let done = y.len() - y.len() % (2 * PAIRS);
+    let pixels = y.iter().zip(rgba.chunks_exact_mut(4)).enumerate().skip(done);
+    for (column, (&y, out)) in pixels {
+        let (Some(&u), Some(&v)) = (u.get(column / 2), v.get(column / 2)) else {
+            break;
+        };
+        out.copy_from_slice(&yuv_to_rgba(y, u, v));
+    }
+}
+
 /// Converts a pixel with the forward transform of [MS-RDPEGFX] 3.3.8.3.1 ("Color Conversion").
 ///
 /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0

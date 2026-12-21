@@ -493,6 +493,10 @@ pub struct GraphicsPipelineClient {
     /// picture's planes. A decode overwrites the whole picture, so none of it is per surface.
     /// Index 0 is the AVC420 picture and the AVC444 main view, index 1 the AVC444 auxiliary view.
     yuv420_scratch: [Yuv420Frame; 2],
+    /// Pixels of the last AVC420 region painted, so the next one reuses the allocation.
+    ///
+    /// A fresh one for every full-screen picture spends longer in the kernel than converting it.
+    rgba_scratch: Vec<u8>,
     /// Built on first use via [`Self::decode_clearcodec`]. `None` means no ClearCodec
     /// frame has arrived yet, not that the codec is unsupported: keeping the ~1.37 MiB
     /// V-bar and glyph cache spine (see `ClearCodecDecoder::new`) unallocated saves that
@@ -557,6 +561,7 @@ impl GraphicsPipelineClient {
             surface_h264_decoders: BTreeMap::new(),
             avc444_frames: BTreeMap::new(),
             yuv420_scratch: [Yuv420Frame::default(), Yuv420Frame::default()],
+            rgba_scratch: Vec::new(),
             clearcodec_decoder: None,
             planar_decoder: BitmapStreamDecoder::default(),
             progressive_decoder: ProgressiveDecoder::new(),
@@ -1372,6 +1377,7 @@ impl GraphicsPipelineClient {
         self.h264_decoder_surface = None;
         self.surface_h264_decoders.clear();
         self.yuv420_scratch = [Yuv420Frame::default(), Yuv420Frame::default()];
+        self.rgba_scratch = Vec::new();
     }
 
     /// The decoder for `surface_id`'s H.264 stream, or `None` when the client has no decoder.
@@ -1762,6 +1768,7 @@ impl GraphicsPipelineClient {
         // and its pixel data. Shared by the no-regionRects fallback and the
         // per-region loop so the BitmapUpdate shape lives in one place (mirrors
         // the `emit_update` closure on the uncompressed path).
+        let mut scratch = core::mem::take(&mut self.rgba_scratch);
         let compositor = &mut self.compositor;
         let handler = &mut self.handler;
         let mut emit_avc420 = |destination_rectangle: ExclusiveRectangle, data: Vec<u8>| {
@@ -1777,6 +1784,11 @@ impl GraphicsPipelineClient {
             };
             compositor.apply_bitmap(update.surface_id, &update.destination_rectangle, &update.data);
             handler.on_bitmap_updated(&update);
+            update.data
+        };
+        let convert = |picture: &Yuv420Frame, region: &ExclusiveRectangle, mut pixels: Vec<u8>| {
+            picture.region_to_rgba_into(region, &mut pixels);
+            pixels
         };
 
         if region_rectangles.is_empty() {
@@ -1787,14 +1799,17 @@ impl GraphicsPipelineClient {
                 DecodedPicture::Rgba(frame) => {
                     crop_decoded_frame(frame.data(), frame.width(), frame.height(), dest_width, dest_height)
                 }
-                DecodedPicture::Yuv420(picture) => picture.region_to_rgba(&ExclusiveRectangle {
-                    left: 0,
-                    top: 0,
-                    right: dest_width,
-                    bottom: dest_height,
-                }),
+                DecodedPicture::Yuv420(picture) => {
+                    let shown = ExclusiveRectangle {
+                        left: 0,
+                        top: 0,
+                        right: dest_width,
+                        bottom: dest_height,
+                    };
+                    convert(picture, &shown, scratch)
+                }
             };
-            emit_avc420(dest_rect.clone(), cropped_data);
+            self.rgba_scratch = emit_avc420(dest_rect.clone(), cropped_data);
             return Ok(());
         }
 
@@ -1839,10 +1854,11 @@ impl GraphicsPipelineClient {
             // region's own top-left, not the frame origin.
             let data = match frame {
                 DecodedPicture::Rgba(frame) => copy_frame_region(frame.data(), frame.width(), &clipped),
-                DecodedPicture::Yuv420(picture) => picture.region_to_rgba(&clipped),
+                DecodedPicture::Yuv420(picture) => convert(picture, &clipped, scratch),
             };
-            emit_avc420(clipped, data);
+            scratch = emit_avc420(clipped, data);
         }
+        self.rgba_scratch = scratch;
         Ok(())
     }
 
