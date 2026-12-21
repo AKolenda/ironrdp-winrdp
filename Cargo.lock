@@ -3348,6 +3348,7 @@ name = "ironrdp-egfx-native"
 version = "0.3.0"
 dependencies = [
  "ironrdp-egfx",
+ "libloading",
  "tracing",
  "windows",
 ]

@@ -137,7 +137,7 @@ The Windows Media Foundation capture backend lives in [`crates/ironrdp-rdpecam-n
 
 #### [`crates/ironrdp-egfx-native`](./crates/ironrdp-egfx-native)
 
-Native H.264 decoders for the `ironrdp-egfx` decoder trait; on Windows, the Media Foundation decoder transform.
+Native H.264 decoders for the `ironrdp-egfx` decoder trait: on Windows, the Media Foundation decoder transform; on Linux, VA-API with the `vaapi` feature.
 
 #### [`crates/ironrdp-rdpegt`](./crates/ironrdp-rdpegt)
 

@@ -17,4 +17,11 @@ The transform lives on a worker thread initialized for the multithreaded apartme
 is `Send` and can be used from any thread. Windows editions without the Media Feature Pack have no
 decoder; creating one then fails.
 
+On Linux, the `vaapi` feature adds `VaapiH264Decoder`, which decodes on the GPU through VA-API:
+
+- `libva` is opened at run time, so nothing links against it and a machine without it only loses this decoder.
+- It decodes progressive 8-bit 4:2:0 streams of I and P pictures, which is what remote desktop servers send, and returns
+  an error for any other.
+- Pictures are returned by the call that submits them, as RGBA or as planes, like on Windows.
+
 Other platforms currently have no native decoder.

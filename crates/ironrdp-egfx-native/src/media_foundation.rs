@@ -5,7 +5,7 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use ironrdp_egfx::decode::{DecodedFrame, DecoderError, DecoderResult, H264Decoder, Yuv420Frame};
+use ironrdp_egfx::decode::{DecodedFrame, DecoderError, DecoderResult, H264Decoder, Yuv420Frame, YuvMatrix};
 use ironrdp_egfx::pdu::{avc_to_annex_b_into, is_avc_format};
 use tracing::{debug, warn};
 use windows::Win32::Media::MediaFoundation::{
@@ -19,6 +19,8 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
+
+use crate::nv12;
 
 /// Longest time a decode waits for the worker thread. Pictures normally decode in milliseconds,
 /// and the caller is blocked meanwhile.
@@ -46,18 +48,6 @@ const PICTURE_POLL: Duration = Duration::from_millis(1);
 const _: () = assert!(PICTURE_WAIT.as_nanos() < DECODE_TIMEOUT.as_nanos());
 /// Spacing of the synthetic sample times, in 100-ns units (30 frames per second).
 const SAMPLE_DURATION: i64 = 333_333;
-
-pub use ironrdp_egfx::decode::YuvMatrix;
-
-/// Luma scale and offset, then V-to-R, U-to-G, V-to-G and U-to-B factors, in 16.16 fixed point.
-fn coefficients(matrix: YuvMatrix) -> (i32, i32, [i32; 4]) {
-    match matrix {
-        // 255/219, 1.596, 0.392, 0.813, 2.017
-        YuvMatrix::Bt601Limited => (76_309, 16, [104_597, 25_675, 53_279, 132_201]),
-        // 1, 1.5748, 0.1873, 0.4681, 1.8556
-        YuvMatrix::Bt709Full => (65_536, 0, [103_206, 12_276, 30_679, 121_609]),
-    }
-}
 
 enum Command {
     Decode(Vec<u8>, mpsc::SyncSender<DecoderResult<Picture>>),
@@ -135,17 +125,14 @@ impl MediaFoundationH264Decoder {
 impl H264Decoder for MediaFoundationH264Decoder {
     fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
         let Picture { pixels, format } = self.decode_picture(data)?;
-        let (Ok(width), Ok(height)) = (usize::try_from(format.width), usize::try_from(format.height)) else {
-            return Err(DecoderError::msg("H.264 picture dimensions overflow"));
-        };
-        let rgba = nv12_to_rgba(&pixels, width, height, format.stride, self.matrix)
-            .ok_or_else(|| DecoderError::msg("the H.264 picture is smaller than its format"))?;
-        Ok(DecodedFrame::new(rgba, format.width, format.height))
+        Ok(nv12_picture(&pixels, format)?.to_rgba(self.matrix))
     }
 
     fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
         let Picture { pixels, format } = self.decode_picture(data)?;
-        nv12_to_yuv420(&pixels, format)
+        let mut frame = Yuv420Frame::default();
+        nv12_picture(&pixels, format)?.copy_into(&mut frame)?;
+        Ok(frame)
     }
 
     fn supports_yuv420(&self) -> bool {
@@ -451,86 +438,17 @@ fn sample_bytes(sample: &IMFSample) -> windows::core::Result<Vec<u8>> {
     data.ok_or_else(windows::core::Error::empty)
 }
 
-/// Splits an NV12 picture into the planes of a YUV 4:2:0 picture.
-fn nv12_to_yuv420(nv12: &[u8], format: OutputFormat) -> DecoderResult<Yuv420Frame> {
+/// The planes of an NV12 picture with contiguous planes.
+fn nv12_picture(nv12: &[u8], format: OutputFormat) -> DecoderResult<nv12::Picture<'_>> {
     let OutputFormat { width, height, stride } = format;
     let (Ok(width), Ok(height)) = (u16::try_from(width), u16::try_from(height)) else {
         return Err(DecoderError::msg("H.264 picture dimensions exceed 65535"));
     };
-    let chroma_width = usize::from(width.div_ceil(2));
-    let chroma_rows = usize::from(height.div_ceil(2));
-    let luma_size = stride * usize::from(height);
-    let Some(interleaved) = nv12.get(luma_size..luma_size + stride * chroma_rows) else {
-        return Err(DecoderError::msg("the H.264 picture is smaller than its format"));
-    };
-    let mut u = Vec::with_capacity(chroma_width * chroma_rows);
-    let mut v = Vec::with_capacity(chroma_width * chroma_rows);
-    for row in interleaved.chunks_exact(stride) {
-        for pair in row.chunks_exact(2).take(chroma_width) {
-            u.push(pair[0]);
-            v.push(pair[1]);
-        }
-    }
-    Yuv420Frame::new(width, height, nv12[..luma_size].to_vec(), stride, u, v, chroma_width)
-}
-
-/// Converts an NV12 picture with `stride`-byte rows to tightly packed RGBA.
-///
-/// Returns `None` when `nv12` is too small for the picture.
-fn nv12_to_rgba(nv12: &[u8], width: usize, height: usize, stride: usize, matrix: YuvMatrix) -> Option<Vec<u8>> {
-    let luma_size = stride.checked_mul(height)?;
-    let chroma_size = stride.checked_mul(height.div_ceil(2))?;
-    if stride < width || nv12.len() < luma_size.checked_add(chroma_size)? {
-        return None;
-    }
-    let (luma, chroma) = nv12.split_at(luma_size);
-    let (scale, black, [v_to_r, u_to_g, v_to_g, u_to_b]) = coefficients(matrix);
-    let mut rgba = Vec::with_capacity(width.checked_mul(height)?.checked_mul(4)?);
-    for y in 0..height {
-        let luma_row = &luma[y * stride..][..width];
-        let chroma_row = &chroma[(y / 2) * stride..][..width.next_multiple_of(2).min(stride)];
-        for (x, luma) in luma_row.iter().enumerate() {
-            let pair = (x / 2) * 2;
-            let (Some(u), Some(v)) = (chroma_row.get(pair), chroma_row.get(pair + 1)) else {
-                return None;
-            };
-            let luma = (i32::from(*luma) - black) * scale + (1 << 15);
-            let u = i32::from(*u) - 128;
-            let v = i32::from(*v) - 128;
-            rgba.push(clamp_channel((luma + v_to_r * v) >> 16));
-            rgba.push(clamp_channel((luma - u_to_g * u - v_to_g * v) >> 16));
-            rgba.push(clamp_channel((luma + u_to_b * u) >> 16));
-            rgba.push(0xFF);
-        }
-    }
-    Some(rgba)
-}
-
-fn clamp_channel(value: i32) -> u8 {
-    // The clamped value is its own low byte.
-    let [low, ..] = value.clamp(0, 255).to_le_bytes();
-    low
+    let chroma_offset = stride * usize::from(height);
+    nv12::Picture::new(nv12, (0, stride), (chroma_offset, stride), (0, 0), (width, height))
+        .ok_or_else(|| DecoderError::msg("the H.264 picture is smaller than its format"))
 }
 
 fn flag_bits(flag: i32) -> u32 {
     u32::from_ne_bytes(flag.to_ne_bytes())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn nv12_converts_with_both_matrices() {
-        // A 2x2 picture with a 4-byte stride: limited-range white, then one chroma pair.
-        let nv12 = [235, 235, 0, 0, 235, 235, 0, 0, 128, 128, 0, 0];
-        let rgba = nv12_to_rgba(&nv12, 2, 2, 4, YuvMatrix::Bt601Limited).unwrap();
-        assert_eq!(rgba, [255, 255, 255, 255].repeat(4));
-
-        let nv12 = [0, 0, 0, 0, 128, 128];
-        let rgba = nv12_to_rgba(&nv12, 2, 2, 2, YuvMatrix::Bt709Full).unwrap();
-        assert_eq!(rgba, [0, 0, 0, 255].repeat(4));
-
-        assert!(nv12_to_rgba(&nv12[..5], 2, 2, 2, YuvMatrix::Bt709Full).is_none());
-    }
 }

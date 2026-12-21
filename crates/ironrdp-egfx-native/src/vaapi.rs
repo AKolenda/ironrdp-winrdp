@@ -1,0 +1,968 @@
+//! H.264 decoding on the GPU with VA-API.
+//!
+//! `libva` is opened at run time, so a machine without it, or without a driver for its GPU, only
+//! loses this decoder.
+//! The structures and constants below are the stable `libva` 2 ABI (`libva.so.2`).
+
+use core::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use core::ptr;
+use std::fs::{File, OpenOptions};
+use std::os::fd::AsRawFd as _;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+
+use ironrdp_egfx::decode::{DecodedFrame, DecoderError, DecoderResult, H264Decoder, Yuv420Frame, YuvMatrix};
+use ironrdp_egfx::pdu::{avc_to_annex_b_into, is_avc_format};
+use libloading::Library;
+use tracing::{debug, trace};
+
+use crate::h264::{self, MAX_REFERENCES, ParameterSets, Pps, Reference, References, SliceHeader, Sps, Unit};
+use crate::nv12;
+
+/// Render nodes Linux creates, starting with the first GPU's.
+const RENDER_NODES: core::ops::RangeInclusive<u32> = 128..=135;
+
+const INVALID_ID: u32 = u32::MAX;
+const STATUS_SUCCESS: c_int = 0;
+const PROFILE_H264_HIGH: c_int = 7;
+const ENTRYPOINT_VLD: c_int = 1;
+const CONFIG_ATTRIB_RT_FORMAT: c_int = 0;
+const RT_FORMAT_YUV420: c_uint = 1;
+const PROGRESSIVE: c_int = 1;
+const PICTURE_PARAMETERS: c_int = 0;
+const SCALING_MATRICES: c_int = 1;
+const SLICE_PARAMETERS: c_int = 4;
+const SLICE_DATA: c_int = 5;
+const PICTURE_INVALID: u32 = 1;
+const PICTURE_SHORT_TERM: u32 = 8;
+const PICTURE_LONG_TERM: u32 = 16;
+const FOURCC_NV12: u32 = u32::from_le_bytes(*b"NV12");
+const LSB_FIRST: u32 = 1;
+
+type Display = *mut c_void;
+
+/// `VAPictureH264`
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Picture {
+    surface: u32,
+    frame_index: u32,
+    flags: u32,
+    top_order_count: i32,
+    bottom_order_count: i32,
+    reserved: [u32; 4],
+}
+
+impl Picture {
+    const INVALID: Self = Self {
+        surface: INVALID_ID,
+        frame_index: 0,
+        flags: PICTURE_INVALID,
+        top_order_count: 0,
+        bottom_order_count: 0,
+        reserved: [0; 4],
+    };
+
+    fn new(reference: &Reference) -> Self {
+        Self {
+            surface: reference.surface,
+            frame_index: reference.long_term.unwrap_or_else(|| u32::from(reference.frame_num)),
+            flags: if reference.long_term.is_some() {
+                PICTURE_LONG_TERM
+            } else {
+                PICTURE_SHORT_TERM
+            },
+            top_order_count: reference.poc.0,
+            bottom_order_count: reference.poc.1,
+            reserved: [0; 4],
+        }
+    }
+}
+
+/// `VAPictureParameterBufferH264`
+#[repr(C)]
+struct PictureParameters {
+    current: Picture,
+    references: [Picture; MAX_REFERENCES],
+    width_in_mbs_minus1: u16,
+    height_in_mbs_minus1: u16,
+    bit_depth_luma_minus8: u8,
+    bit_depth_chroma_minus8: u8,
+    reference_count: u8,
+    sequence_fields: u32,
+    slice_group_count_minus1: u8,
+    slice_group_map_type: u8,
+    slice_group_change_rate_minus1: u16,
+    initial_qp: i8,
+    initial_sp_qp: i8,
+    chroma_qp_offset: i8,
+    second_chroma_qp_offset: i8,
+    picture_fields: u32,
+    frame_num: u16,
+    reserved: [u32; 8],
+}
+
+/// `VAIQMatrixBufferH264`
+#[repr(C)]
+struct ScalingMatrices {
+    lists_4x4: [[u8; 16]; 6],
+    lists_8x8: [[u8; 64]; 2],
+    reserved: [u32; 4],
+}
+
+/// `VASliceParameterBufferH264`
+#[repr(C)]
+struct SliceParameters {
+    data_size: u32,
+    data_offset: u32,
+    data_flag: u32,
+    data_bit_offset: u16,
+    first_mb: u16,
+    slice_type: u8,
+    direct_spatial_prediction: u8,
+    active_references_l0_minus1: u8,
+    active_references_l1_minus1: u8,
+    cabac_init: u8,
+    qp_delta: i8,
+    disable_deblocking: u8,
+    alpha_offset: i8,
+    beta_offset: i8,
+    list0: [Picture; 32],
+    list1: [Picture; 32],
+    luma_log2_denominator: u8,
+    chroma_log2_denominator: u8,
+    list0_weights: Weights,
+    list1_weights: Weights,
+    reserved: [u32; 4],
+}
+
+/// The weights of one reference list, which `libva` declares as separate fields.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Weights {
+    luma_present: u8,
+    luma_weights: [i16; 32],
+    luma_offsets: [i16; 32],
+    chroma_present: u8,
+    chroma_weights: [[i16; 2]; 32],
+    chroma_offsets: [[i16; 2]; 32],
+}
+
+impl Weights {
+    const NONE: Self = Self {
+        luma_present: 0,
+        luma_weights: [0; 32],
+        luma_offsets: [0; 32],
+        chroma_present: 0,
+        chroma_weights: [[0; 2]; 32],
+        chroma_offsets: [[0; 2]; 32],
+    };
+}
+
+/// `VAImageFormat`
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ImageFormat {
+    fourcc: u32,
+    byte_order: u32,
+    bits_per_pixel: u32,
+    depth: u32,
+    masks: [u32; 4],
+    reserved: [u32; 4],
+}
+
+impl ImageFormat {
+    const NV12: Self = Self {
+        fourcc: FOURCC_NV12,
+        byte_order: LSB_FIRST,
+        bits_per_pixel: 12,
+        depth: 0,
+        masks: [0; 4],
+        reserved: [0; 4],
+    };
+}
+
+/// `VAImage`
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Image {
+    id: u32,
+    format: ImageFormat,
+    buffer: u32,
+    width: u16,
+    height: u16,
+    data_size: u32,
+    plane_count: u32,
+    pitches: [u32; 3],
+    offsets: [u32; 3],
+    palette_entries: i32,
+    entry_bytes: i32,
+    component_order: [i8; 4],
+    reserved: [u32; 4],
+}
+
+impl Image {
+    /// What libva fills in when it creates an image.
+    const EMPTY: Self = Self {
+        id: INVALID_ID,
+        format: ImageFormat::NV12,
+        buffer: INVALID_ID,
+        width: 0,
+        height: 0,
+        data_size: 0,
+        plane_count: 0,
+        pitches: [0; 3],
+        offsets: [0; 3],
+        palette_entries: 0,
+        entry_bytes: 0,
+        component_order: [0; 4],
+        reserved: [0; 4],
+    };
+}
+
+/// `VAConfigAttrib`
+#[repr(C)]
+struct ConfigAttribute {
+    kind: c_int,
+    value: c_uint,
+}
+
+// The sizes the C declarations have, so a mistake above cannot reach a driver.
+const _: () = {
+    assert!(size_of::<Picture>() == 36);
+    assert!(size_of::<PictureParameters>() == 672);
+    assert!(core::mem::offset_of!(PictureParameters, sequence_fields) == 620);
+    assert!(core::mem::offset_of!(PictureParameters, picture_fields) == 632);
+    assert!(size_of::<ScalingMatrices>() == 240);
+    assert!(size_of::<SliceParameters>() == 3128);
+    assert!(core::mem::offset_of!(SliceParameters, list0) == 28);
+    assert!(core::mem::offset_of!(SliceParameters, luma_log2_denominator) == 2332);
+    assert!(core::mem::offset_of!(SliceParameters, list1_weights) == 2722);
+    assert!(core::mem::offset_of!(SliceParameters, reserved) == 3112);
+    assert!(size_of::<ImageFormat>() == 48);
+    assert!(size_of::<Image>() == 120);
+    assert!(core::mem::offset_of!(Image, offsets) == 80);
+};
+
+macro_rules! functions {
+    ($($field:ident: $symbol:literal fn($($argument:ty),*) -> $result:ty;)*) => {
+        /// The `libva` entry points this decoder calls.
+        struct Functions {
+            $($field: unsafe extern "C" fn($($argument),*) -> $result,)*
+            // INVARIANT: the libraries stay loaded as long as the pointers into them.
+            _libraries: [Library; 2],
+        }
+
+        impl Functions {
+            fn load() -> Result<Self, libloading::Error> {
+                // SAFETY: Loading libva runs no initializer with requirements on the caller.
+                let core = unsafe { Library::new("libva.so.2") }?;
+                // SAFETY: As above.
+                let drm = unsafe { Library::new("libva-drm.so.2") }?;
+                Ok(Self {
+                    $($field: {
+                        let library = if $symbol.to_bytes() == b"vaGetDisplayDRM" { &drm } else { &core };
+                        // SAFETY: The signature is the one libva 2 declares for this symbol.
+                        *unsafe { library.get($symbol.to_bytes_with_nul()) }?
+                    },)*
+                    _libraries: [core, drm],
+                })
+            }
+        }
+    };
+}
+
+functions! {
+    display: c"vaGetDisplayDRM" fn(c_int) -> Display;
+    set_error_callback: c"vaSetErrorCallback" fn(Display, *const c_void, *mut c_void) -> *const c_void;
+    set_info_callback: c"vaSetInfoCallback" fn(Display, *const c_void, *mut c_void) -> *const c_void;
+    initialize: c"vaInitialize" fn(Display, *mut c_int, *mut c_int) -> c_int;
+    terminate: c"vaTerminate" fn(Display) -> c_int;
+    vendor: c"vaQueryVendorString" fn(Display) -> *const c_char;
+    describe: c"vaErrorStr" fn(c_int) -> *const c_char;
+    create_config: c"vaCreateConfig"
+        fn(Display, c_int, c_int, *mut ConfigAttribute, c_int, *mut u32) -> c_int;
+    destroy_config: c"vaDestroyConfig" fn(Display, u32) -> c_int;
+    create_surfaces: c"vaCreateSurfaces"
+        fn(Display, c_uint, c_uint, c_uint, *mut u32, c_uint, *mut c_void, c_uint) -> c_int;
+    destroy_surfaces: c"vaDestroySurfaces" fn(Display, *mut u32, c_int) -> c_int;
+    create_context: c"vaCreateContext"
+        fn(Display, u32, c_int, c_int, c_int, *mut u32, c_int, *mut u32) -> c_int;
+    destroy_context: c"vaDestroyContext" fn(Display, u32) -> c_int;
+    create_buffer: c"vaCreateBuffer"
+        fn(Display, u32, c_int, c_uint, c_uint, *mut c_void, *mut u32) -> c_int;
+    destroy_buffer: c"vaDestroyBuffer" fn(Display, u32) -> c_int;
+    begin_picture: c"vaBeginPicture" fn(Display, u32, u32) -> c_int;
+    render_picture: c"vaRenderPicture" fn(Display, u32, *mut u32, c_int) -> c_int;
+    end_picture: c"vaEndPicture" fn(Display, u32) -> c_int;
+    sync_surface: c"vaSyncSurface" fn(Display, u32) -> c_int;
+    create_image: c"vaCreateImage" fn(Display, *mut ImageFormat, c_int, c_int, *mut Image) -> c_int;
+    derive_image: c"vaDeriveImage" fn(Display, u32, *mut Image) -> c_int;
+    destroy_image: c"vaDestroyImage" fn(Display, u32) -> c_int;
+    get_image: c"vaGetImage" fn(Display, u32, c_int, c_int, c_uint, c_uint, u32) -> c_int;
+    map_buffer: c"vaMapBuffer" fn(Display, u32, *mut *mut c_void) -> c_int;
+    unmap_buffer: c"vaUnmapBuffer" fn(Display, u32) -> c_int;
+}
+
+/// A GPU that decodes H.264.
+struct Gpu {
+    va: Functions,
+    display: Display,
+    config: u32,
+    // INVARIANT: open as long as `display`, which uses its descriptor.
+    _node: File,
+}
+
+// SAFETY: libva and its drivers lock the display for each call, and it is not tied to the thread that opened it.
+unsafe impl Send for Gpu {}
+// SAFETY: As above, concurrent calls on one display are allowed.
+unsafe impl Sync for Gpu {}
+
+impl Gpu {
+    /// The GPU, opened once however many surfaces decode H.264.
+    fn shared() -> DecoderResult<Arc<Self>> {
+        static SHARED: Mutex<Weak<Gpu>> = Mutex::new(Weak::new());
+        let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(gpu) = shared.upgrade() {
+            return Ok(gpu);
+        }
+        let gpu = Arc::new(Self::open()?);
+        *shared = Arc::downgrade(&gpu);
+        Ok(gpu)
+    }
+
+    fn open() -> DecoderResult<Self> {
+        let mut failure = DecoderError::msg("no GPU render node");
+        for number in RENDER_NODES {
+            let path = format!("/dev/dri/renderD{number}");
+            let Ok(node) = OpenOptions::new().read(true).write(true).open(&path) else {
+                continue;
+            };
+            // Each attempt loads its own handles, which only counts references after the first.
+            let va = Functions::load().map_err(|error| DecoderError::new("VA-API is not installed", error))?;
+            match Self::open_node(va, node) {
+                Ok(gpu) => {
+                    // SAFETY: `display` is initialized, and the string lives as long as it does.
+                    let vendor = unsafe { (gpu.va.vendor)(gpu.display) };
+                    let vendor = if vendor.is_null() {
+                        String::new()
+                    } else {
+                        // SAFETY: libva returns a NUL-terminated string.
+                        unsafe { CStr::from_ptr(vendor) }.to_string_lossy().into_owned()
+                    };
+                    debug!(%path, vendor, "Opened a GPU for H.264 decoding");
+                    return Ok(gpu);
+                }
+                Err(error) => {
+                    debug!(%path, %error, "This GPU does not decode H.264");
+                    failure = error;
+                }
+            }
+        }
+        Err(failure)
+    }
+
+    fn open_node(va: Functions, node: File) -> DecoderResult<Self> {
+        // SAFETY: The descriptor is open, and `node` keeps it so for the life of the display.
+        let display = unsafe { (va.display)(node.as_raw_fd()) };
+        if display.is_null() {
+            return Err(DecoderError::msg("VA-API has no display for the render node"));
+        }
+        // By default libva writes to standard error, which belongs to the application.
+        // SAFETY: The display is valid, and no callback is a documented argument.
+        unsafe { (va.set_error_callback)(display, ptr::null(), ptr::null_mut()) };
+        // SAFETY: As above.
+        unsafe { (va.set_info_callback)(display, ptr::null(), ptr::null_mut()) };
+
+        let mut gpu = Self {
+            va,
+            display,
+            config: INVALID_ID,
+            _node: node,
+        };
+        let (mut major, mut minor) = (0, 0);
+        // SAFETY: The display is valid, and both versions are writable.
+        let status = unsafe { (gpu.va.initialize)(display, &mut major, &mut minor) };
+        // Dropping `gpu` terminates the display, which libva requires after a failure too.
+        gpu.check("vaInitialize", status)?;
+
+        let mut format = ConfigAttribute {
+            kind: CONFIG_ATTRIB_RT_FORMAT,
+            value: RT_FORMAT_YUV420,
+        };
+        let mut config = INVALID_ID;
+        // Every stream the parser accepts is within the High profile.
+        // SAFETY: The attribute and the identifier outlive the call.
+        let status =
+            unsafe { (gpu.va.create_config)(display, PROFILE_H264_HIGH, ENTRYPOINT_VLD, &mut format, 1, &mut config) };
+        gpu.check("vaCreateConfig", status)?;
+        gpu.config = config;
+        Ok(gpu)
+    }
+
+    fn check(&self, call: &str, status: c_int) -> DecoderResult<()> {
+        if status == STATUS_SUCCESS {
+            return Ok(());
+        }
+        // SAFETY: libva returns a static string for any status.
+        let description = unsafe { (self.va.describe)(status) };
+        let description = if description.is_null() {
+            String::new()
+        } else {
+            // SAFETY: As above, the string is NUL-terminated.
+            unsafe { CStr::from_ptr(description) }.to_string_lossy().into_owned()
+        };
+        Err(DecoderError::msg(format!("{call} failed: {description}")))
+    }
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        if self.config != INVALID_ID {
+            // SAFETY: The configuration belongs to this display, and no context uses it any more.
+            unsafe { (self.va.destroy_config)(self.display, self.config) };
+        }
+        // SAFETY: Nothing uses the display after this.
+        unsafe { (self.va.terminate)(self.display) };
+    }
+}
+
+/// Decoded pictures and the decoding context for one picture size.
+struct Session {
+    gpu: Arc<Gpu>,
+    context: u32,
+    /// Every picture that can be a reference, and one to decode into.
+    surfaces: Vec<u32>,
+    /// Where decoded pictures are copied for the CPU to read, when the driver cannot map them themselves.
+    copy: Option<Image>,
+    size_in_mbs: (u16, u16),
+    max_references: u8,
+}
+
+impl Session {
+    fn new(gpu: Arc<Gpu>, sps: &Sps) -> DecoderResult<Self> {
+        let (width, height) = (u32::from(sps.width_in_mbs) * 16, u32::from(sps.height_in_mbs) * 16);
+        let mut session = Self {
+            context: INVALID_ID,
+            surfaces: Vec::new(),
+            copy: None,
+            size_in_mbs: (sps.width_in_mbs, sps.height_in_mbs),
+            max_references: sps.max_references,
+            gpu,
+        };
+        let gpu = &session.gpu;
+
+        let count = u32::from(sps.max_references.max(1)) + 1;
+        let mut surfaces = vec![INVALID_ID; usize::from(sps.max_references.max(1)) + 1];
+        // SAFETY: `surfaces` has room for `count` identifiers, and no attributes are passed.
+        let status = unsafe {
+            (gpu.va.create_surfaces)(
+                gpu.display,
+                RT_FORMAT_YUV420,
+                width,
+                height,
+                surfaces.as_mut_ptr(),
+                count,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        gpu.check("vaCreateSurfaces", status)?;
+        session.surfaces = surfaces;
+
+        let gpu = &session.gpu;
+        // SAFETY: The surfaces were just created on this display, and the count matches.
+        let status = unsafe {
+            (gpu.va.create_context)(
+                gpu.display,
+                gpu.config,
+                signed(width)?,
+                signed(height)?,
+                PROGRESSIVE,
+                session.surfaces.as_mut_ptr(),
+                signed(count)?,
+                &mut session.context,
+            )
+        };
+        session.gpu.check("vaCreateContext", status)?;
+
+        debug!(width, height, surfaces = count, "Started decoding H.264 on the GPU");
+        Ok(session)
+    }
+
+    fn fits(&self, sps: &Sps) -> bool {
+        self.size_in_mbs == (sps.width_in_mbs, sps.height_in_mbs) && self.max_references == sps.max_references
+    }
+
+    /// A surface that no reference uses.
+    fn free_surface(&self, references: &References) -> DecoderResult<u32> {
+        self.surfaces
+            .iter()
+            .copied()
+            .find(|&surface| references.pictures().iter().all(|r| r.surface != surface))
+            .ok_or_else(|| DecoderError::msg("every H.264 surface is in use"))
+    }
+
+    fn decode(
+        &self,
+        surface: u32,
+        picture: &PictureParameters,
+        scaling: &ScalingMatrices,
+        slices: &[(SliceParameters, &[u8])],
+    ) -> DecoderResult<()> {
+        let gpu = &self.gpu;
+        // The driver reads the buffers until the picture is submitted, and they are freed right after.
+        let mut buffers = Buffers {
+            session: self,
+            ids: Vec::with_capacity(2 + 2 * slices.len()),
+        };
+        buffers.push(PICTURE_PARAMETERS, core::slice::from_ref(picture))?;
+        buffers.push(SCALING_MATRICES, core::slice::from_ref(scaling))?;
+        for (parameters, data) in slices {
+            buffers.push(SLICE_PARAMETERS, core::slice::from_ref(parameters))?;
+            buffers.push(SLICE_DATA, data)?;
+        }
+        let count = c_int::try_from(buffers.ids.len()).map_err(|_| DecoderError::msg("too many H.264 slices"))?;
+
+        // SAFETY: The context and the surface belong to this display.
+        let status = unsafe { (gpu.va.begin_picture)(gpu.display, self.context, surface) };
+        gpu.check("vaBeginPicture", status)?;
+        // SAFETY: `ids` holds `count` buffers created for this context.
+        let rendered = unsafe { (gpu.va.render_picture)(gpu.display, self.context, buffers.ids.as_mut_ptr(), count) };
+        // The picture is ended whatever happened, or the next one could not begin.
+        // SAFETY: The picture was begun above.
+        let ended = unsafe { (gpu.va.end_picture)(gpu.display, self.context) };
+        gpu.check("vaRenderPicture", rendered)?;
+        gpu.check("vaEndPicture", ended)
+    }
+
+    /// Makes the decoded picture readable, and passes its planes to `read`.
+    fn read<T>(
+        &mut self,
+        surface: u32,
+        read: impl FnOnce(&nv12::Picture<'_>) -> DecoderResult<T>,
+        sps: &Sps,
+    ) -> DecoderResult<T> {
+        let gpu = Arc::clone(&self.gpu);
+        // SAFETY: The surface belongs to this display.
+        let status = unsafe { (gpu.va.sync_surface)(gpu.display, surface) };
+        gpu.check("vaSyncSurface", status)?;
+
+        // Mapping the surface itself saves the driver a copy, but not every driver has a layout to map.
+        if self.copy.is_none() {
+            let mut image = Image::EMPTY;
+            // SAFETY: The surface belongs to this display, and the image is writable.
+            let status = unsafe { (gpu.va.derive_image)(gpu.display, surface, &mut image) };
+            if status == STATUS_SUCCESS {
+                let _image = DerivedImage {
+                    gpu: &gpu,
+                    id: image.id,
+                };
+                if image.format.fourcc == FOURCC_NV12 {
+                    return read_image(&gpu, &image, sps, read);
+                }
+            }
+            debug!(status, "The driver cannot map H.264 pictures, copying them instead");
+            self.copy = Some(self.create_copy()?);
+        }
+        let image = self
+            .copy
+            .as_ref()
+            .ok_or_else(|| DecoderError::msg("no image to copy the H.264 picture into"))?;
+        // SAFETY: The image has the size of the surface, which the rectangle covers.
+        let status = unsafe {
+            (gpu.va.get_image)(
+                gpu.display,
+                surface,
+                0,
+                0,
+                u32::from(self.size_in_mbs.0) * 16,
+                u32::from(self.size_in_mbs.1) * 16,
+                image.id,
+            )
+        };
+        gpu.check("vaGetImage", status)?;
+        read_image(&gpu, image, sps, read)
+    }
+
+    fn create_copy(&self) -> DecoderResult<Image> {
+        let gpu = &self.gpu;
+        let mut format = ImageFormat::NV12;
+        let mut image = Image::EMPTY;
+        // SAFETY: The format and the image outlive the call.
+        let status = unsafe {
+            (gpu.va.create_image)(
+                gpu.display,
+                &mut format,
+                c_int::from(self.size_in_mbs.0) * 16,
+                c_int::from(self.size_in_mbs.1) * 16,
+                &mut image,
+            )
+        };
+        gpu.check("vaCreateImage", status)?;
+        Ok(image)
+    }
+}
+
+/// A surface's own memory as an image, given back once it has been read.
+struct DerivedImage<'a> {
+    gpu: &'a Gpu,
+    id: u32,
+}
+
+impl Drop for DerivedImage<'_> {
+    fn drop(&mut self) {
+        // SAFETY: The image was derived on this display and is not mapped any more.
+        unsafe { (self.gpu.va.destroy_image)(self.gpu.display, self.id) };
+    }
+}
+
+/// Maps `image` and passes the planes of the shown picture to `read`.
+fn read_image<T>(
+    gpu: &Gpu,
+    image: &Image,
+    sps: &Sps,
+    read: impl FnOnce(&nv12::Picture<'_>) -> DecoderResult<T>,
+) -> DecoderResult<T> {
+    let mut data = ptr::null_mut();
+    // SAFETY: The buffer belongs to the image, and is not mapped yet.
+    let status = unsafe { (gpu.va.map_buffer)(gpu.display, image.buffer, &mut data) };
+    gpu.check("vaMapBuffer", status)?;
+    let result = if data.is_null() {
+        Err(DecoderError::msg("vaMapBuffer returned no memory"))
+    } else {
+        let length = size(image.data_size);
+        // SAFETY: The driver mapped `data_size` bytes, which stay mapped and unwritten until
+        // `vaUnmapBuffer` below.
+        let bytes = unsafe { core::slice::from_raw_parts(data.cast::<u8>().cast_const(), length) };
+        nv12::Picture::new(
+            bytes,
+            (size(image.offsets[0]), size(image.pitches[0])),
+            (size(image.offsets[1]), size(image.pitches[1])),
+            sps.crop_origin,
+            sps.shown,
+        )
+        .ok_or_else(|| DecoderError::msg("the GPU's picture is smaller than its format"))
+        .and_then(|picture| read(&picture))
+    };
+    // SAFETY: The buffer was mapped above, and `result` borrows nothing from it.
+    let status = unsafe { (gpu.va.unmap_buffer)(gpu.display, image.buffer) };
+    let result = result?;
+    gpu.check("vaUnmapBuffer", status)?;
+    Ok(result)
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let gpu = &self.gpu;
+        if let Some(image) = &self.copy {
+            // SAFETY: The image belongs to this display and is not mapped.
+            unsafe { (gpu.va.destroy_image)(gpu.display, image.id) };
+        }
+        if self.context != INVALID_ID {
+            // SAFETY: No picture is being decoded in the context.
+            unsafe { (gpu.va.destroy_context)(gpu.display, self.context) };
+        }
+        if let Ok(count) = c_int::try_from(self.surfaces.len())
+            && count != 0
+        {
+            // SAFETY: The surfaces belong to this display, and the context using them is gone.
+            unsafe { (gpu.va.destroy_surfaces)(gpu.display, self.surfaces.as_mut_ptr(), count) };
+        }
+    }
+}
+
+/// The parameter and data buffers of one picture.
+struct Buffers<'a> {
+    session: &'a Session,
+    ids: Vec<u32>,
+}
+
+impl Buffers<'_> {
+    fn push<T>(&mut self, kind: c_int, contents: &[T]) -> DecoderResult<()> {
+        let gpu = &self.session.gpu;
+        let length = c_uint::try_from(size_of_val(contents)).map_err(|_| DecoderError::msg("H.264 slice too large"))?;
+        let mut id = INVALID_ID;
+        // SAFETY: libva copies `length` bytes from `contents` during the call, and does not write to them.
+        let status = unsafe {
+            (gpu.va.create_buffer)(
+                gpu.display,
+                self.session.context,
+                kind,
+                length,
+                1,
+                contents.as_ptr().cast_mut().cast::<c_void>(),
+                &mut id,
+            )
+        };
+        gpu.check("vaCreateBuffer", status)?;
+        self.ids.push(id);
+        Ok(())
+    }
+}
+
+impl Drop for Buffers<'_> {
+    fn drop(&mut self) {
+        let gpu = &self.session.gpu;
+        for &id in &self.ids {
+            // SAFETY: The buffer was created on this display, and its picture has been submitted or given up.
+            unsafe { (gpu.va.destroy_buffer)(gpu.display, id) };
+        }
+    }
+}
+
+/// H.264 decoder using the GPU through VA-API.
+///
+/// It decodes progressive 8-bit 4:2:0 streams of I and P pictures, which is what remote desktop
+/// servers send, and returns an error for any other so that another decoder can take over at a key frame.
+pub struct VaapiH264Decoder {
+    gpu: Arc<Gpu>,
+    matrix: YuvMatrix,
+    annex_b: Vec<u8>,
+    parameter_sets: ParameterSets,
+    references: References,
+    session: Option<Session>,
+}
+
+impl VaapiH264Decoder {
+    /// Creates a decoder converting pictures with `matrix`.
+    ///
+    /// Fails when VA-API is not installed or no GPU decodes H.264.
+    pub fn new(matrix: YuvMatrix) -> DecoderResult<Self> {
+        Ok(Self {
+            gpu: Gpu::shared()?,
+            matrix,
+            annex_b: Vec::new(),
+            parameter_sets: ParameterSets::default(),
+            references: References::default(),
+            session: None,
+        })
+    }
+
+    fn decode_with<T>(
+        &mut self,
+        data: &[u8],
+        read: impl FnOnce(&nv12::Picture<'_>) -> DecoderResult<T>,
+    ) -> DecoderResult<T> {
+        let mut annex_b = core::mem::take(&mut self.annex_b);
+        let stream = if is_avc_format(data) {
+            avc_to_annex_b_into(data, &mut annex_b);
+            &annex_b
+        } else {
+            data
+        };
+        let result = self.decode_stream(stream, read);
+        self.annex_b = annex_b;
+        result
+    }
+
+    fn decode_stream<T>(
+        &mut self,
+        stream: &[u8],
+        read: impl FnOnce(&nv12::Picture<'_>) -> DecoderResult<T>,
+    ) -> DecoderResult<T> {
+        let mut slices = Vec::new();
+        for unit in h264::nal_units(stream) {
+            if let Unit::Slice(header) = self.parameter_sets.read(unit)? {
+                slices.push((header, unit));
+            }
+        }
+        let Some((first, _)) = slices.first() else {
+            return Err(DecoderError::msg("no H.264 picture in the update"));
+        };
+        let same_picture = |header: &SliceHeader| {
+            (header.frame_num, header.key_frame, header.reference)
+                == (first.frame_num, first.key_frame, first.reference)
+        };
+        if !(slices.iter().all(|(header, _)| same_picture(header))
+            && slices.iter().skip(1).all(|(header, _)| header.first_mb != 0))
+        {
+            return Err(DecoderError::msg("more than one H.264 picture in the update"));
+        }
+        let (sps, pps) = self.parameter_sets.active(first)?;
+
+        if self.session.as_ref().is_none_or(|session| !session.fits(sps)) {
+            if !first.key_frame {
+                return Err(DecoderError::msg("H.264 picture size changed without a key frame"));
+            }
+            self.session = None;
+            self.references.clear();
+            self.session = Some(Session::new(Arc::clone(&self.gpu), sps)?);
+        }
+        let session = self
+            .session
+            .as_mut()
+            .ok_or_else(|| DecoderError::msg("no H.264 decoding session"))?;
+
+        let poc = self.references.begin(sps, first)?;
+        let surface = session.free_surface(&self.references)?;
+        let picture = picture_parameters(sps, pps, first, &self.references, surface, poc);
+        let (lists_4x4, lists_8x8) = pps.scaling_lists(sps);
+        let scaling = ScalingMatrices {
+            lists_4x4,
+            lists_8x8,
+            reserved: [0; 4],
+        };
+        let parameters: Vec<_> = slices
+            .iter()
+            .map(|(header, unit)| Ok((slice_parameters(sps, header, &self.references, unit)?, *unit)))
+            .collect::<DecoderResult<_>>()?;
+        let decoded = session.decode(surface, &picture, &scaling, &parameters);
+        // The numbering goes on even when the GPU failed, as later pictures count this one.
+        self.references.finish(sps, first, surface, poc);
+        decoded?;
+        trace!(
+            frame_num = first.frame_num,
+            key_frame = first.key_frame,
+            slices = slices.len(),
+            "Decoded an H.264 picture on the GPU"
+        );
+        session.read(surface, read, sps)
+    }
+}
+
+impl H264Decoder for VaapiH264Decoder {
+    fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
+        let matrix = self.matrix;
+        self.decode_with(data, |picture| Ok(picture.to_rgba(matrix)))
+    }
+
+    fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
+        let mut frame = Yuv420Frame::default();
+        self.decode_yuv420_into(data, &mut frame)?;
+        Ok(frame)
+    }
+
+    fn decode_yuv420_into(&mut self, data: &[u8], out: &mut Yuv420Frame) -> DecoderResult<()> {
+        self.decode_with(data, |picture| picture.copy_into(out))
+    }
+
+    fn supports_yuv420(&self) -> bool {
+        true
+    }
+
+    fn reset(&mut self) {
+        // The surfaces are kept for a new stream of the same size.
+        self.parameter_sets = ParameterSets::default();
+        self.references.clear();
+    }
+}
+
+fn picture_parameters(
+    sps: &Sps,
+    pps: &Pps,
+    slice: &SliceHeader,
+    references: &References,
+    surface: u32,
+    poc: (i32, i32),
+) -> PictureParameters {
+    let mut current = Picture::new(&Reference {
+        surface,
+        frame_num: slice.frame_num,
+        long_term: None,
+        poc,
+    });
+    if !slice.reference {
+        current.flags = 0;
+    }
+    let mut pictures = [Picture::INVALID; MAX_REFERENCES];
+    for (picture, reference) in pictures.iter_mut().zip(references.pictures()) {
+        *picture = Picture::new(reference);
+    }
+    PictureParameters {
+        current,
+        references: pictures,
+        width_in_mbs_minus1: sps.width_in_mbs - 1,
+        height_in_mbs_minus1: sps.height_in_mbs - 1,
+        bit_depth_luma_minus8: 0,
+        bit_depth_chroma_minus8: 0,
+        reference_count: sps.max_references,
+        sequence_fields: 1 // chroma_format_idc
+            | (u32::from(sps.gaps_allowed) << 3)
+            | (1 << 4) // frame_mbs_only_flag
+            | (u32::from(sps.direct_8x8_inference) << 6)
+            | (u32::from(31 <= sps.level) << 7) // MinLumaBiPredSize8x8
+            | ((sps.log2_max_frame_num - 4) << 8)
+            | (sps.poc_type << 12)
+            | ((sps.log2_max_poc_lsb - 4) << 14),
+        slice_group_count_minus1: 0,
+        slice_group_map_type: 0,
+        slice_group_change_rate_minus1: 0,
+        initial_qp: pps.initial_qp,
+        initial_sp_qp: pps.initial_sp_qp,
+        chroma_qp_offset: pps.chroma_qp_offset,
+        second_chroma_qp_offset: pps.second_chroma_qp_offset,
+        picture_fields: u32::from(pps.entropy_coding)
+            | (u32::from(pps.weighted_prediction) << 1)
+            | (pps.weighted_biprediction << 2)
+            | (u32::from(pps.transform_8x8) << 4)
+            | (u32::from(pps.constrained_intra) << 6)
+            | (u32::from(pps.bottom_poc_present) << 7)
+            | (u32::from(pps.deblocking_control) << 8)
+            | (u32::from(pps.redundant_pictures) << 9)
+            | (u32::from(slice.reference) << 10),
+        frame_num: slice.frame_num,
+        reserved: [0; 8],
+    }
+}
+
+fn slice_parameters(
+    sps: &Sps,
+    slice: &SliceHeader,
+    references: &References,
+    unit: &[u8],
+) -> DecoderResult<SliceParameters> {
+    let mut list0 = [Picture::INVALID; 32];
+    if !slice.intra {
+        let list = references.list(sps, slice);
+        // An entry without a picture is only reachable after a loss, where any picture beats none.
+        let substitute = list.iter().flatten().next().copied();
+        let substitute = substitute.ok_or_else(|| DecoderError::msg("H.264 picture refers to missing pictures"))?;
+        for (picture, reference) in list0.iter_mut().zip(list) {
+            *picture = Picture::new(&reference.unwrap_or(substitute));
+        }
+    }
+    let mut weights = Weights::NONE;
+    let (mut luma_log2_denominator, mut chroma_log2_denominator) = (0, 0);
+    if let Some(table) = &slice.weights {
+        (luma_log2_denominator, chroma_log2_denominator) = (table.luma_log2_denominator, table.chroma_log2_denominator);
+        weights.luma_present = 1;
+        weights.chroma_present = 1;
+        for (index, weight) in table.weights.iter().enumerate().take(32) {
+            (weights.luma_weights[index], weights.luma_offsets[index]) = weight.luma;
+            weights.chroma_weights[index] = weight.chroma.map(|(weight, _)| weight);
+            weights.chroma_offsets[index] = weight.chroma.map(|(_, offset)| offset);
+        }
+    }
+    Ok(SliceParameters {
+        data_size: u32::try_from(unit.len()).map_err(|_| DecoderError::msg("H.264 slice too large"))?,
+        data_offset: 0,
+        data_flag: 0,
+        data_bit_offset: slice.data_bit_offset,
+        first_mb: slice.first_mb,
+        slice_type: if slice.intra { 2 } else { 0 },
+        direct_spatial_prediction: 0,
+        active_references_l0_minus1: slice.active_references.saturating_sub(1),
+        active_references_l1_minus1: 0,
+        cabac_init: slice.cabac_init,
+        qp_delta: slice.qp_delta,
+        disable_deblocking: slice.disable_deblocking,
+        alpha_offset: slice.alpha_offset,
+        beta_offset: slice.beta_offset,
+        list0,
+        list1: [Picture::INVALID; 32],
+        luma_log2_denominator,
+        chroma_log2_denominator,
+        list0_weights: weights,
+        list1_weights: Weights::NONE,
+        reserved: [0; 4],
+    })
+}
+
+fn signed(value: u32) -> DecoderResult<c_int> {
+    c_int::try_from(value).map_err(|_| DecoderError::msg("H.264 picture too large"))
+}
+
+fn size(value: u32) -> usize {
+    // Linux targets have at least 32-bit pointers.
+    usize::try_from(value).unwrap_or(usize::MAX)
+}
