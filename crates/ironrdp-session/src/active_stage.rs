@@ -1485,10 +1485,27 @@ pub fn composite_graphics_pipeline(
     if let Some((width, height)) = output_reset {
         image.reset_preserving_pointer(width, height)?;
     }
-    let (region, regions) = composite_graphics_rows(
-        image,
-        gfx.drain_output_views().map(|u| (u.region, u.data, Some(u.stride))),
-    )?;
+    let mut region: Option<InclusiveRectangle> = None;
+    let mut regions = Vec::new();
+    for view in gfx.drain_output_views() {
+        // Views come in paint order, so each goes to the image before the next.
+        let (changed, applied) = match view.picture {
+            Some(picture) => {
+                let changed = image.show_picture(picture)?;
+                if changed.is_none() {
+                    warn!(region = ?view.region, "Dropping a picture outside the image bounds");
+                }
+                let applied = changed.iter().cloned().collect();
+                (changed, applied)
+            }
+            None => composite_graphics_rows(image, [(view.region, view.data, Some(view.stride))])?,
+        };
+        region = match (region, changed) {
+            (Some(region), Some(changed)) => Some(region.union(&changed)),
+            (region, changed) => region.or(changed),
+        };
+        regions.extend(applied);
+    }
     Ok(CompositedGraphics {
         reset: output_reset.is_some(),
         region,

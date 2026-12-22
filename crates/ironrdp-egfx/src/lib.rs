@@ -12,4 +12,5 @@ pub mod compositor;
 pub mod decode;
 pub mod encode;
 pub mod pdu;
+pub mod picture;
 pub mod server;

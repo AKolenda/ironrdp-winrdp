@@ -9,6 +9,7 @@ mod compositor;
 #[cfg(feature = "openh264-bundled")]
 mod decode;
 mod decoded_frame;
+mod deferred;
 #[cfg(feature = "openh264-bundled")]
 mod encode;
 mod persistent_cache;

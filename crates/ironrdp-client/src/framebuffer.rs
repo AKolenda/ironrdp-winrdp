@@ -13,7 +13,9 @@ use core::num::NonZeroU16;
 use core::time::Duration;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use ironrdp_pdu::geometry::{InclusiveRectangle, Rectangle as _};
+pub use ironrdp_egfx::picture::PictureLayer;
+use ironrdp_egfx::picture::PictureLayers;
+use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle, Rectangle as _};
 use smallvec::SmallVec;
 
 type Damage = SmallVec<[InclusiveRectangle; 8]>;
@@ -42,6 +44,15 @@ fn record_damage(damage: &mut Damage, rect: InclusiveRectangle) {
     }
 }
 
+fn exclusive(area: &InclusiveRectangle) -> ExclusiveRectangle {
+    ExclusiveRectangle {
+        left: area.left,
+        top: area.top,
+        right: area.right.saturating_add(1),
+        bottom: area.bottom.saturating_add(1),
+    }
+}
+
 fn convert_pixels(source: &[u8], target: &mut [u32]) {
     for (dst, pixel) in target.iter_mut().zip(source.chunks_exact(4)) {
         // Read the whole RGBA word. Its low byte is the unwanted alpha.
@@ -49,11 +60,37 @@ fn convert_pixels(source: &[u8], target: &mut [u32]) {
     }
 }
 
+/// Writes tightly packed RGBA rows into `area` of a frame `stride` pixels wide.
+fn write_pixels(pixels: &mut [u32], stride: usize, area: &ExclusiveRectangle, rgba: &[u8]) {
+    let columns = usize::from(area.right - area.left);
+    for (row, source) in (usize::from(area.top)..).zip(rgba.chunks_exact(columns * 4)) {
+        let start = row * stride + usize::from(area.left);
+        convert_pixels(source, &mut pixels[start..start + columns]);
+    }
+}
+
+/// What a host has to draw for one changed area of a [`Framebuffer`].
+#[derive(Debug, Clone)]
+pub enum FrameUpdate {
+    /// Copy this area from [`Framebuffer::pixels`].
+    Pixels(ExclusiveRectangle),
+    /// Convert and draw the picture within its rectangles.
+    Picture(PictureLayer),
+}
+
+fn split_updates(layers: &PictureLayers, area: &ExclusiveRectangle, updates: &mut Vec<FrameUpdate>) {
+    updates.extend(layers.uncovered(area).into_iter().map(FrameUpdate::Pixels));
+    let pictures = layers.iter().filter_map(|layer| layer.within(area));
+    updates.extend(pictures.map(FrameUpdate::Picture));
+}
+
 /// The remote desktop as `0x00RRGGBB` pixels, row-major with a stride of [`Self::width`]:
 /// the layout of [`RdpOutputEvent::Image`](crate::rdp::RdpOutputEvent::Image).
 #[derive(Debug, Default)]
 pub struct Framebuffer {
     pixels: Vec<u32>,
+    /// Graphics pipeline pictures not converted into `pixels` yet.
+    layers: PictureLayers,
     width: u16,
     height: u16,
     /// Pending damage since the last presentation, bounded by MAX_REGIONS.
@@ -75,9 +112,32 @@ impl Framebuffer {
         self.height
     }
 
-    /// `width * height` pixels in `0x00RRGGBB` form.
+    /// `width * height` pixels in `0x00RRGGBB` form, out of date within [`Self::pictures`].
     pub fn pixels(&self) -> &[u32] {
         &self.pixels
+    }
+
+    /// The areas showing pictures that are not converted into [`Self::pixels`].
+    ///
+    /// Always empty unless [`RdpClient::with_deferred_pictures`](crate::rdp::RdpClient::with_deferred_pictures) asks for
+    /// them. A host that can't draw them calls [`Self::resolve_pictures`] first.
+    pub fn pictures(&self) -> &PictureLayers {
+        &self.layers
+    }
+
+    /// Converts every picture shown into [`Self::pixels`].
+    pub fn resolve_pictures(&mut self) {
+        let everything = ExclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: self.width,
+            bottom: self.height,
+        };
+        let stride = usize::from(self.width);
+        let pixels = &mut self.pixels;
+        self.layers.resolve(&everything, |area, rgba| {
+            write_pixels(pixels, stride, area, rgba);
+        });
     }
 
     /// Takes the bounding box of the areas changed since the last call, if any.
@@ -93,6 +153,31 @@ impl Framebuffer {
     #[must_use = "the returned regions must be painted before their damage is discarded"]
     pub fn take_dirty_regions(&mut self) -> impl Iterator<Item = InclusiveRectangle> + '_ {
         self.dirty.drain(..)
+    }
+
+    /// Drains the changed areas like [`Self::take_dirty_regions`], split into the parts pictures cover and the rest.
+    /// Nothing overlaps within one area.
+    #[must_use = "the returned updates must be drawn before their damage is discarded"]
+    pub fn take_updates(&mut self) -> Vec<FrameUpdate> {
+        let mut updates = Vec::new();
+        for area in self.dirty.drain(..) {
+            split_updates(&self.layers, &exclusive(&area), &mut updates);
+        }
+        updates
+    }
+
+    /// The whole frame as [`Self::take_updates`] would return it, for a host that has drawn none of it yet.
+    /// Takes no damage.
+    pub fn all_updates(&self) -> Vec<FrameUpdate> {
+        let mut updates = Vec::new();
+        let everything = ExclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: self.width,
+            bottom: self.height,
+        };
+        split_updates(&self.layers, &everything, &mut updates);
+        updates
     }
 
     /// Converts `region` of an RGBA32 image into the frame and adds it to the dirty area.
@@ -118,6 +203,19 @@ impl Framebuffer {
     ///
     /// Panics if the input does not hold exactly four bytes per pixel.
     pub fn update_regions(&mut self, rgba: &[u8], width: u16, height: u16, regions: &[InclusiveRectangle]) -> bool {
+        self.update_with_pictures(rgba, &PictureLayers::default(), width, height, regions)
+    }
+
+    /// Like [`Self::update_regions`], for an image that shows `pictures` over its pixels.
+    /// They are taken over as they are.
+    pub(crate) fn update_with_pictures(
+        &mut self,
+        rgba: &[u8],
+        pictures: &PictureLayers,
+        width: u16,
+        height: u16,
+        regions: &[InclusiveRectangle],
+    ) -> bool {
         assert_eq!(
             rgba.len(),
             usize::from(width) * usize::from(height) * 4,
@@ -143,6 +241,7 @@ impl Framebuffer {
             self.width = width;
             self.height = height;
             self.pixels.resize(usize::from(width) * usize::from(height), 0);
+            self.layers.clear();
             // The previous dirty area may lie outside the new size, and all of the frame changes anyway.
             self.dirty.clear();
             changed.push(whole);
@@ -159,15 +258,18 @@ impl Framebuffer {
 
         for region in changed {
             let stride = usize::from(width);
-            let (left, right) = (usize::from(region.left), usize::from(region.right) + 1);
-            let top = usize::from(region.top);
-            let end = usize::from(region.bottom) + 1;
-            if left == 0 && right == stride {
-                convert_pixels(
-                    &rgba[top * stride * 4..end * stride * 4],
-                    &mut self.pixels[top * stride..end * stride],
-                );
-            } else {
+            let area = exclusive(&region);
+            for part in pictures.uncovered(&area) {
+                self.layers.overwrite(&part);
+                let (left, right) = (usize::from(part.left), usize::from(part.right));
+                let (top, end) = (usize::from(part.top), usize::from(part.bottom));
+                if left == 0 && right == stride {
+                    convert_pixels(
+                        &rgba[top * stride * 4..end * stride * 4],
+                        &mut self.pixels[top * stride..end * stride],
+                    );
+                    continue;
+                }
                 for y in top..end {
                     let row = y * stride;
                     convert_pixels(
@@ -175,6 +277,12 @@ impl Framebuffer {
                         &mut self.pixels[row + left..row + right],
                     );
                 }
+            }
+            for layer in pictures.iter().filter_map(|layer| layer.within(&area)) {
+                let pixels = &mut self.pixels;
+                self.layers.show(layer, |area, rgba| {
+                    write_pixels(pixels, stride, area, rgba);
+                });
             }
             record_damage(&mut self.dirty, region);
         }
@@ -201,6 +309,7 @@ impl Framebuffer {
         self.width = width.get();
         self.height = height.get();
         self.stale = true;
+        self.layers.clear();
         self.dirty.clear();
         self.dirty.push(InclusiveRectangle {
             left: 0,

@@ -248,6 +248,16 @@ impl Yuv420Frame {
         self.height
     }
 
+    /// The luma plane and the distance between its rows, for copying it whole.
+    pub fn luma_plane(&self) -> (&[u8], usize) {
+        (&self.y, self.luma_stride)
+    }
+
+    /// The U and V planes and the distance between the rows of each.
+    pub fn chroma_planes(&self) -> ([&[u8]; 2], usize) {
+        ([&self.u, &self.v], self.chroma_stride)
+    }
+
     /// Luma row `row`, `width` bytes long, or `None` past the last row.
     pub fn luma_row(&self, row: usize) -> Option<&[u8]> {
         plane_row(

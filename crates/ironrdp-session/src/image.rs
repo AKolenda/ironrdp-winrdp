@@ -1,11 +1,12 @@
 use std::sync::Arc;
 
 use ironrdp_core::assert_impl;
+use ironrdp_egfx::picture::{PictureLayer, PictureLayers};
 use ironrdp_graphics::color_conversion::{rdp_15bit_to_rgb, rdp_16bit_to_rgb};
 use ironrdp_graphics::image_processing::{ImageRegion, ImageRegionMut, PixelFormat};
 use ironrdp_graphics::pointer::DecodedPointer;
 use ironrdp_graphics::rectangle_processing::Region;
-use ironrdp_pdu::geometry::{InclusiveRectangle, Rectangle as _};
+use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle, Rectangle as _};
 use tracing::{debug, trace};
 
 use crate::{SessionError, SessionErrorExt as _, SessionErrorKind, SessionResult, custom_err};
@@ -15,6 +16,8 @@ const TILE_SIZE: u16 = 64;
 pub struct DecodedImage {
     pixel_format: PixelFormat,
     data: Vec<u8>,
+    /// Graphics pipeline pictures not converted into `data` yet.
+    layers: PictureLayers,
 
     /// Part of the pointer image which should be drawn
     pointer_src_rect: InclusiveRectangle,
@@ -69,6 +72,32 @@ enum PointerLayer {
 struct PointerRenderingState {
     redraw: bool,
     update_rectangle: InclusiveRectangle,
+}
+
+fn exclusive(area: &InclusiveRectangle) -> ExclusiveRectangle {
+    ExclusiveRectangle {
+        left: area.left,
+        top: area.top,
+        right: area.right.saturating_add(1),
+        bottom: area.bottom.saturating_add(1),
+    }
+}
+
+/// Writes tightly packed RGBA rows into `area` of an image `width` pixels wide.
+fn write_rgba(data: &mut [u8], width: usize, [r, g, b, a]: [usize; 4], area: &ExclusiveRectangle, rgba: &[u8]) {
+    let row_bytes = usize::from(area.right - area.left) * 4;
+    for (row, source) in (usize::from(area.top)..).zip(rgba.chunks_exact(row_bytes)) {
+        let start = (row * width + usize::from(area.left)) * 4;
+        let Some(target) = data.get_mut(start..start + row_bytes) else {
+            return;
+        };
+        for (target, source) in target.chunks_exact_mut(4).zip(source.chunks_exact(4)) {
+            target[r] = source[0];
+            target[g] = source[1];
+            target[b] = source[2];
+            target[a] = source[3];
+        }
+    }
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -149,6 +178,7 @@ impl DecodedImage {
         Self {
             pixel_format,
             data: vec![0; len],
+            layers: PictureLayers::default(),
             width,
             height,
 
@@ -173,8 +203,75 @@ impl DecodedImage {
         self.pixel_format
     }
 
+    /// The pixels, out of date within [`Self::pictures`].
     pub fn data(&self) -> &[u8] {
         &self.data
+    }
+
+    /// The areas showing pictures that are not converted into [`Self::data`].
+    ///
+    /// Always empty unless the graphics pipeline defers pictures
+    /// ([`GraphicsPipelineClient::with_deferred_pictures`]). [`Self::resolve_pictures`] converts them.
+    ///
+    /// [`GraphicsPipelineClient::with_deferred_pictures`]: ironrdp_egfx::client::GraphicsPipelineClient::with_deferred_pictures
+    pub fn pictures(&self) -> &PictureLayers {
+        &self.layers
+    }
+
+    /// Converts every picture shown into [`Self::data`].
+    pub fn resolve_pictures(&mut self) {
+        let everything = InclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: self.width,
+            bottom: self.height,
+        };
+        self.resolve(&everything);
+    }
+
+    /// Converts the pictures shown within `area` into the pixels, which are about to be read or changed there.
+    fn resolve(&mut self, area: &InclusiveRectangle) {
+        if self.layers.is_empty() {
+            return;
+        }
+        let width = usize::from(self.width);
+        let offsets = self.pixel_format.channel_offsets();
+        let data = &mut self.data;
+        self.layers.resolve(&exclusive(area), |shown, rgba| {
+            write_rgba(data, width, offsets, shown, rgba);
+        });
+    }
+
+    /// Shows a graphics pipeline picture without converting it, unless the software pointer is drawn over it.
+    pub(crate) fn show_picture(&mut self, layer: PictureLayer) -> SessionResult<Option<InclusiveRectangle>> {
+        let mut changed: Option<InclusiveRectangle> = None;
+        for rectangle in layer.rectangles() {
+            let area = InclusiveRectangle {
+                left: rectangle.left,
+                top: rectangle.top,
+                right: rectangle.right.saturating_sub(1),
+                bottom: rectangle.bottom.saturating_sub(1),
+            };
+            if !self.rect_fits(&area) {
+                return Ok(None);
+            }
+            changed = Some(changed.map_or_else(|| area.clone(), |changed| changed.union(&area)));
+        }
+        let Some(changed) = changed else {
+            return Ok(None);
+        };
+        // What the new picture covers needs no conversion.
+        for rectangle in layer.rectangles() {
+            self.layers.overwrite(rectangle);
+        }
+        let pointer = self.pointer_rendering_begin(&changed)?;
+        let width = usize::from(self.width);
+        let offsets = self.pixel_format.channel_offsets();
+        let data = &mut self.data;
+        self.layers.show(layer, |shown, rgba| {
+            write_rgba(data, width, offsets, shown, rgba);
+        });
+        self.pointer_rendering_end(pointer).map(Some)
     }
 
     pub fn width(&self) -> u16 {
@@ -215,6 +312,7 @@ impl DecodedImage {
         // buffer again.
         self.data.clear();
         self.data.resize(len, 0);
+        self.layers.clear();
         self.width = width;
         self.height = height;
         self.pointer_src_rect = InclusiveRectangle::empty();
@@ -290,11 +388,9 @@ impl DecodedImage {
             return Ok(None);
         }
 
-        let pointer = if let Some(pointer) = &self.pointer {
-            pointer
-        } else {
+        if self.pointer.is_none() {
             return Ok(None);
-        };
+        }
 
         if self.pointer_src_rect.width() == 0 || self.pointer_src_rect.height() == 0 {
             return Ok(None);
@@ -310,6 +406,12 @@ impl DecodedImage {
         if dest_rect.width() == 0 || dest_rect.height() == 0 {
             return Ok(None);
         }
+
+        // The pointer is blended with the pixels under it.
+        self.resolve(&dest_rect);
+        let Some(pointer) = &self.pointer else {
+            return Ok(None);
+        };
 
         let pointer_src_rect_width = usize::from(self.pointer_src_rect.width());
         let pointer_src_rect_height = usize::from(self.pointer_src_rect.height());
@@ -519,10 +621,13 @@ impl DecodedImage {
 
     /// This method should be called BEFORE and framebuffer updates, with the update rectangle,
     /// to determine if the pointer needs to be redrawn (overlapping with the update rectangle).
+    ///
+    /// It also converts the pictures shown there, since an update may leave some of the pixels as they are.
     fn pointer_rendering_begin(
         &mut self,
         update_rectangle: &InclusiveRectangle,
     ) -> SessionResult<PointerRenderingState> {
+        self.resolve(update_rectangle);
         if !self.is_pointer_redraw_required(update_rectangle) || self.pointer.is_none() {
             return Ok(PointerRenderingState {
                 redraw: false,
@@ -962,6 +1067,8 @@ impl DecodedImage {
         let left = usize::from(update_rectangle.left);
         let [ri, gi, bi, ai] = self.pixel_format.channel_offsets();
 
+        // Every pixel is replaced, so a picture shown there needs no conversion.
+        self.layers.overwrite(&exclusive(update_rectangle));
         let pointer_rendering_state = self.pointer_rendering_begin(update_rectangle)?;
 
         // Row by row, with the channel order fixed per loop so the copy can

@@ -60,6 +60,7 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use ironrdp_core::{Decode as _, MonotonicInstant, ReadCursor, impl_as_any};
 use ironrdp_dvc::{DvcClientProcessor, DvcMessage, DvcProcessor};
@@ -95,6 +96,7 @@ use crate::pdu::{
     MapSurfaceToScaledWindowPdu, MapSurfaceToWindowPdu, PixelFormat, QueueDepth, RawCapabilitySet, SolidFillPdu,
     SurfaceToCachePdu, SurfaceToSurfacePdu, WireToSurface2Pdu,
 };
+use crate::picture::{PictureLayer, PictureLayers, SharedPicture};
 
 /// Upper bound on the region-clipping work of one RemoteFX command: rectangles scanned while
 /// normalizing each frame's region, plus tiles times normalized rectangles. It bounds the work a
@@ -497,6 +499,10 @@ pub struct GraphicsPipelineClient {
     ///
     /// A fresh one for every full-screen picture spends longer in the kernel than converting it.
     rgba_scratch: Vec<u8>,
+    /// Whether large AVC420 pictures are shown as they are; see [`Self::with_deferred_pictures`].
+    deferred_pictures: bool,
+    /// Pictures shown before, whose planes serve again once no canvas shows them any more.
+    shared_pictures: Vec<Arc<Yuv420Frame>>,
     /// Built on first use via [`Self::decode_clearcodec`]. `None` means no ClearCodec
     /// frame has arrived yet, not that the codec is unsupported: keeping the ~1.37 MiB
     /// V-bar and glyph cache spine (see `ClearCodecDecoder::new`) unallocated saves that
@@ -562,6 +568,8 @@ impl GraphicsPipelineClient {
             avc444_frames: BTreeMap::new(),
             yuv420_scratch: [Yuv420Frame::default(), Yuv420Frame::default()],
             rgba_scratch: Vec::new(),
+            deferred_pictures: false,
+            shared_pictures: Vec::new(),
             clearcodec_decoder: None,
             planar_decoder: BitmapStreamDecoder::default(),
             progressive_decoder: ProgressiveDecoder::new(),
@@ -611,6 +619,17 @@ impl GraphicsPipelineClient {
     #[must_use]
     pub fn with_progressive_tile_executor(mut self, executor: Box<dyn TileExecutor>) -> Self {
         self.progressive_decoder = ProgressiveDecoder::with_executor(executor);
+        self
+    }
+
+    /// Leave large H.264 pictures unconverted, for a host whose GPU converts them.
+    ///
+    /// [`OutputView::picture`](crate::compositor::OutputView::picture) then carries the decoded planes instead of
+    /// pixels, and [`GraphicsPipelineHandler::on_bitmap_updated`] is not called for those updates. It needs a decoder
+    /// that returns YUV planes at once ([`H264Decoder::supports_yuv420`]) and changes nothing with another.
+    #[must_use]
+    pub fn with_deferred_pictures(mut self, deferred: bool) -> Self {
+        self.deferred_pictures = deferred;
         self
     }
 
@@ -1378,6 +1397,7 @@ impl GraphicsPipelineClient {
         self.surface_h264_decoders.clear();
         self.yuv420_scratch = [Yuv420Frame::default(), Yuv420Frame::default()];
         self.rgba_scratch = Vec::new();
+        self.shared_pictures = Vec::new();
     }
 
     /// The decoder for `surface_id`'s H.264 stream, or `None` when the client has no decoder.
@@ -1659,6 +1679,14 @@ impl GraphicsPipelineClient {
         let stream = Avc420BitmapStream::decode(&mut cursor).map_err(|e| decode_err!(e))?;
         let behind_held_commands = !self.releasing && !self.held.is_empty();
 
+        if self.deferred_pictures
+            && !behind_held_commands
+            && self.h264_decoder.as_ref().is_some_and(|decoder| decoder.supports_yuv420())
+            && PictureLayers::worthwhile(&stream.rectangles)
+        {
+            return self.decode_avc420_deferred(surface_id, dest_rect, &stream);
+        }
+
         // Taken before the decoder borrows `self`, and put back once the picture is painted.
         let mut picture = core::mem::take(&mut self.yuv420_scratch[0]);
         let Some(decoder) = self.surface_h264_decoder(surface_id)? else {
@@ -1708,6 +1736,61 @@ impl GraphicsPipelineClient {
             flushed: false,
         });
         Ok(())
+    }
+
+    /// Decodes an AVC420 picture into planes the surface can keep, and shows it there unconverted.
+    fn decode_avc420_deferred(
+        &mut self,
+        surface_id: u16,
+        dest_rect: &ExclusiveRectangle,
+        stream: &Avc420BitmapStream<'_>,
+    ) -> PduResult<()> {
+        let mut picture = self.take_shared_picture();
+        let Some(decoder) = self.surface_h264_decoder(surface_id)? else {
+            debug!("No H.264 decoder configured, skipping AVC420 frame");
+            return Ok(());
+        };
+        // INVARIANT: `take_shared_picture` returns a picture nothing else holds.
+        if let Some(planes) = Arc::get_mut(&mut picture) {
+            decoder
+                .decode_yuv420_into(stream.data, planes)
+                .map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
+        }
+        self.shared_pictures.push(Arc::clone(&picture));
+
+        let bounds = self.surfaces.get(&surface_id).map(|s| (s.width, s.height));
+        let bounds = bounds.unwrap_or((dest_rect.right, dest_rect.bottom));
+        let visible = stream.rectangles.iter().map(|rect| ExclusiveRectangle {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right.min(bounds.0),
+            bottom: rect.bottom.min(bounds.1),
+        });
+        let covered = u32::from(dest_rect.right - dest_rect.left) <= u32::from(picture.width())
+            && u32::from(dest_rect.bottom - dest_rect.top) <= u32::from(picture.height());
+        let layer = PictureLayer::new(SharedPicture::new(Arc::clone(&picture)), (0, 0), visible);
+        if covered && self.compositor.show_picture(surface_id, layer).is_ok() {
+            return Ok(());
+        }
+        // The surface needs pixels, or the picture is too small for it, which painting reports.
+        let picture = self.shared_pictures.pop().map_or(picture, |shared| shared);
+        let frame = match Arc::try_unwrap(picture) {
+            Ok(planes) => planes,
+            Err(shared) => Yuv420Frame::clone(&shared),
+        };
+        self.paint_avc420(surface_id, dest_rect, &stream.rectangles, &frame.into())
+    }
+
+    /// A picture nothing shows any more, or a new one.
+    fn take_shared_picture(&mut self) -> Arc<Yuv420Frame> {
+        // The surface, the session's image, the host's frame and its GPU can each still show a different one.
+        const KEPT: usize = 4;
+        let free = self.shared_pictures.iter().position(|picture| Arc::strong_count(picture) == 1);
+        let picture = free.map(|free| self.shared_pictures.swap_remove(free)).unwrap_or_default();
+        while KEPT <= self.shared_pictures.len() {
+            self.shared_pictures.remove(0);
+        }
+        picture
     }
 
     /// The decoder serving `surface_id`, once [`Self::surface_h264_decoder`] gave it one.

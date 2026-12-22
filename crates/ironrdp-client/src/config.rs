@@ -185,6 +185,8 @@ pub struct Config {
     pub(crate) redirection: Option<crate::redirection::RedirectionHop>,
     #[cfg(any(feature = "sound", feature = "rdpdr"))]
     pub(crate) audio_quality_mode: AudioQualityMode,
+    /// Set by [`RdpClient::with_deferred_pictures`](crate::rdp::RdpClient::with_deferred_pictures).
+    pub(crate) deferred_pictures: bool,
     pub(crate) rail_client_status_flags: Option<u32>,
     pub(crate) rail_system_parameters: Option<Vec<ironrdp_rail::pdu::ClientSystemParameter>>,
     /// Initial RemoteApp launch queued after the RAIL handshake.
@@ -3703,6 +3705,7 @@ impl ConfigBuilder {
             redirection: None,
             #[cfg(any(feature = "sound", feature = "rdpdr"))]
             audio_quality_mode: self.audio_quality_mode.unwrap_or_default(),
+            deferred_pictures: false,
             rail_client_status_flags: self.rail_client_status_flags,
             rail_system_parameters: self.rail_system_parameters,
             rail_initial_execute,

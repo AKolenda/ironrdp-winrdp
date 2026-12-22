@@ -25,6 +25,7 @@ use tracing::debug;
 
 use crate::cache::{CACHE_BYTES, CachedBitmap, SMALL_CACHE_BYTES};
 use crate::pdu::{Color, PixelFormat, Point};
+use crate::picture::{PictureLayer, PictureLayers};
 
 const BYTES_PER_PIXEL: usize = 4;
 
@@ -81,7 +82,15 @@ pub struct OutputView<'a> {
     /// Byte distance between adjacent row starts.
     pub stride: usize,
     /// RGBA8888 pixels, borrowed from a surface or owned by a snapshot.
+    ///
+    /// Empty when [`Self::picture`] shows the region instead.
     pub data: Cow<'a, [u8]>,
+    /// The decoded picture covering the whole region, on the output.
+    ///
+    /// Only a client built with [`GraphicsPipelineClient::with_deferred_pictures`] returns one.
+    ///
+    /// [`GraphicsPipelineClient::with_deferred_pictures`]: crate::client::GraphicsPipelineClient::with_deferred_pictures
+    pub picture: Option<PictureLayer>,
 }
 
 /// A rectangular region of a RemoteApp window whose pixels changed within a frame.
@@ -148,8 +157,15 @@ struct Surface {
     first_dirty: Option<usize>,
     width: u16,
     height: u16,
-    /// RGBA8888, `width * height * 4` bytes.
+    /// RGBA8888, `width * height * 4` bytes, out of date where `layers` show a picture.
     data: Vec<u8>,
+    /// Pictures not converted into `data` yet.
+    ///
+    /// INVARIANT: empty unless the surface has no alpha of its own and is mapped to the output unscaled, or not at all.
+    /// Everything that reads `data` resolves the area first.
+    layers: PictureLayers,
+    /// Bytes charged for the picture in `layers`, released with it.
+    layer_bytes: usize,
     /// Output mapping if this surface is visible on the graphics output, else `None`.
     mapping: Option<OutputMapping>,
     /// RAIL window mapping if this surface is presented in a RemoteApp window, else `None`.
@@ -251,8 +267,46 @@ impl Surface {
         mapping.target_width == u32::from(self.width) && mapping.target_height == u32::from(self.height)
     }
 
+    /// Converts the pictures shown within a rectangle into `data`, which is about to be read there.
+    fn resolve(&mut self, left: u16, top: u16, right: u16, bottom: u16) {
+        let area = ExclusiveRectangle {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let (width, height) = (self.width, self.height);
+        let data = &mut self.data;
+        self.layers.resolve(&area, |shown, rgba| {
+            let canvas = CanvasMut { data, width, height };
+            blit_region(
+                canvas,
+                shown.left,
+                shown.top,
+                shown.right - shown.left,
+                shown.bottom - shown.top,
+                rgba,
+            );
+        });
+    }
+
+    fn resolve_all(&mut self) {
+        self.resolve(0, 0, self.width, self.height);
+    }
+
+    /// Notes that a rectangle is about to get new pixels.
+    fn overwrite(&mut self, x: u16, y: u16, w: u16, h: u16) {
+        self.layers.overwrite(&ExclusiveRectangle {
+            left: x,
+            top: y,
+            right: x.saturating_add(w),
+            bottom: y.saturating_add(h),
+        });
+    }
+
     /// Sets [`Self::has_alpha`], keeping its invariant.
     fn admit_alpha(&mut self) {
+        self.resolve_all();
         if !self.has_alpha {
             make_opaque(&mut self.data);
             self.has_alpha = true;
@@ -412,7 +466,11 @@ impl Compositor {
         self.committed = Vec::new();
         self.snapshot_bytes = 0;
         // The charge is counted again from what the reset keeps.
-        let kept_bytes = self.surfaces.values().map(|surface| surface.data.len()).sum::<usize>()
+        let kept_bytes = self
+            .surfaces
+            .values()
+            .map(|surface| surface.data.len() + surface.layer_bytes)
+            .sum::<usize>()
             + self.reserved_bytes
             + self.ready_windows.iter().map(|update| update.data.len()).sum::<usize>()
             + self.frame.len() * size_of::<DirtyRegion>();
@@ -548,7 +606,7 @@ impl Compositor {
         // so re-creating one must not charge twice for the same slot.
         // A refused re-creation also drops the previous canvas, so its commands become no-ops.
         if let Some(previous) = self.surfaces.remove(&id) {
-            self.release(previous.data.len());
+            self.release(previous.data.len() + previous.layer_bytes);
         }
 
         if width == 0 || height == 0 || width > MAX_SURFACE_DIM || height > MAX_SURFACE_DIM {
@@ -567,6 +625,8 @@ impl Compositor {
                 width,
                 height,
                 data: vec![0; len],
+                layers: PictureLayers::default(),
+                layer_bytes: 0,
                 mapping: None,
                 window: None,
                 has_alpha: pixel_format == PixelFormat::ARgb,
@@ -584,7 +644,7 @@ impl Compositor {
     pub(crate) fn delete_surface(&mut self, id: u16) {
         self.snapshot_committed();
         if let Some(surface) = self.surfaces.remove(&id) {
-            self.release(surface.data.len());
+            self.release(surface.data.len() + surface.layer_bytes);
         }
     }
 
@@ -619,6 +679,9 @@ impl Compositor {
         let Some(surface) = self.surfaces.get_mut(&id) else {
             return;
         };
+        if !surface.unscaled(mapping) {
+            surface.resolve_all();
+        }
         surface.mapping = Some(mapping);
         surface.window = None;
         let (w, h) = (surface.width, surface.height);
@@ -652,10 +715,67 @@ impl Compositor {
             );
             return;
         };
+        surface.resolve_all();
         surface.mapping = None;
         surface.window = Some(window);
         // The mapped area becomes visible in its window.
         self.record_dirty(id, 0, 0, window.mapped_width, window.mapped_height);
+    }
+
+    /// Show a decoded picture within a surface without converting it, and record the resulting output delta.
+    ///
+    /// Returns the layer when the surface needs its pixels, or none can be charged for it: the caller then writes
+    /// them with [`Self::apply_bitmap`].
+    pub(crate) fn show_picture(&mut self, surface_id: u16, layer: PictureLayer) -> Result<(), PictureLayer> {
+        self.snapshot_committed();
+        let deferrable = |surface: &Surface| {
+            !surface.has_alpha
+                && surface.window.is_none()
+                && surface.mapping.is_none_or(|mapping| surface.unscaled(mapping))
+        };
+        if !self.surfaces.get(&surface_id).is_some_and(deferrable) {
+            return Err(layer);
+        }
+        let bytes = layer.picture().planes().allocated_bytes();
+        // INVARIANT: a surface holds one picture, so the new one's charge replaces the old one's.
+        self.settle_layers(surface_id);
+        if !self.charge(bytes) {
+            return Err(layer);
+        }
+        let Some(surface) = self.surfaces.get_mut(&surface_id) else {
+            self.release(bytes);
+            return Err(layer);
+        };
+        let previous = core::mem::replace(&mut surface.layer_bytes, bytes);
+        let changed = layer.rectangles().to_vec();
+        let (width, height) = (surface.width, surface.height);
+        let data = &mut surface.data;
+        surface.layers.show(layer, |shown, rgba| {
+            let canvas = CanvasMut { data, width, height };
+            blit_region(
+                canvas,
+                shown.left,
+                shown.top,
+                shown.right - shown.left,
+                shown.bottom - shown.top,
+                rgba,
+            );
+        });
+        self.release(previous);
+        for rect in changed {
+            self.record_dirty(surface_id, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top);
+        }
+        Ok(())
+    }
+
+    /// Releases the charge for a surface's picture once nothing shows it any more.
+    fn settle_layers(&mut self, surface_id: u16) {
+        if let Some(surface) = self.surfaces.get_mut(&surface_id)
+            && surface.layers.is_empty()
+        {
+            let bytes = core::mem::take(&mut surface.layer_bytes);
+            self.release(bytes);
+        }
     }
 
     /// Write a decoded RGBA8888 bitmap into a surface sub-rectangle (the output of
@@ -676,6 +796,7 @@ impl Compositor {
                 // window-mapped surface, leaving the alpha the Alpha codec set.
                 blit_color_region(surface.canvas_mut(), x, y, w, h, rgba);
             } else {
+                surface.overwrite(x, y, w, h);
                 blit_region(surface.canvas_mut(), x, y, w, h, rgba);
             }
         }
@@ -745,6 +866,7 @@ impl Compositor {
             let w = rect.right.saturating_sub(rect.left);
             let h = rect.bottom.saturating_sub(rect.top);
             if let Some(surface) = self.surfaces.get_mut(&surface_id) {
+                surface.overwrite(x, y, w, h);
                 fill_region(surface.canvas_mut(), x, y, w, h, px);
             }
             self.record_dirty(surface_id, x, y, w, h);
@@ -783,8 +905,11 @@ impl Compositor {
         if w == 0 || h == 0 || dst_points.is_empty() {
             return;
         }
+        // INVARIANT: the clamps above keep both sums within the surface.
+        src.resolve(src_rect.left, src_rect.top, src_rect.left + w, src_rect.top + h);
         if src_id == dst_id {
             if let [point] = dst_points {
+                src.overwrite(point.x, point.y, w, h);
                 scroll_region(src.canvas_mut(), (src_rect.left, src_rect.top), point, w, h);
                 self.record_dirty(dst_id, point.x, point.y, w, h);
                 return;
@@ -802,6 +927,7 @@ impl Compositor {
                 make_opaque(&mut tile);
             }
             for point in dst_points {
+                dst.overwrite(point.x, point.y, w, h);
                 blit_region(dst.canvas_mut(), point.x, point.y, w, h, &tile);
             }
         }
@@ -856,11 +982,13 @@ impl Compositor {
         // Nothing above removes a surface, so this lookup cannot fail. Handle it by
         // releasing rather than unwrapping: a charge without a matching insert would
         // leak budget permanently, which is a worse failure than a skipped tile.
-        let Some(surface) = self.surfaces.get(&surface_id) else {
+        let Some(surface) = self.surfaces.get_mut(&surface_id) else {
             self.release(len);
             return;
         };
 
+        // INVARIANT: the clamps above keep both sums within the surface.
+        surface.resolve(src_rect.left, src_rect.top, src_rect.left + w, src_rect.top + h);
         let mut data = copy_region(&surface.data, surface.width, src_rect.left, src_rect.top, w, h);
         let has_alpha = surface.has_alpha;
         if !has_alpha {
@@ -960,6 +1088,7 @@ impl Compositor {
                 surface.admit_alpha();
             }
             for point in dst_points {
+                surface.overwrite(point.x, point.y, w, h);
                 blit_region(surface.canvas_mut(), point.x, point.y, w, h, &tile.data);
             }
         }
@@ -1097,10 +1226,27 @@ impl Compositor {
             stride: usize::from(update.region.right - update.region.left) * BYTES_PER_PIXEL,
             region: update.region,
             data: Cow::Owned(update.data),
+            picture: None,
         });
         let surfaces = &self.surfaces;
         let (width, height) = (self.output_width, self.output_height);
-        owned.chain(frame.into_iter().filter_map(move |dirty| {
+        let parts = frame.into_iter().flat_map(|dirty| {
+            // A region a picture covers in part becomes several views.
+            let surface = surfaces.get(&dirty.surface_id).filter(|surface| !surface.layers.is_empty());
+            let mut parts: Vec<(DirtyRegion, Option<PictureLayer>)> = Vec::new();
+            let Some(surface) = surface else {
+                return vec![(dirty, None)];
+            };
+            let surface_id = dirty.surface_id;
+            for layer in surface.layers.iter().filter_map(|layer| layer.within(&dirty.rect)) {
+                let covered = layer.rectangles().iter().cloned();
+                parts.extend(covered.map(|rect| (DirtyRegion { surface_id, rect }, Some(layer.clone()))));
+            }
+            let uncovered = surface.layers.uncovered(&dirty.rect).into_iter();
+            parts.extend(uncovered.map(|rect| (DirtyRegion { surface_id, rect }, None)));
+            parts
+        });
+        owned.chain(parts.filter_map(move |(dirty, picture)| {
             let surface = surfaces.get(&dirty.surface_id)?;
             let (mapping, region, len) = surface.project(&dirty.rect, width, height)?;
             let unscaled = surface.unscaled(mapping);
@@ -1119,6 +1265,19 @@ impl Compositor {
             }
             let w = usize::from(region.right - region.left);
             let h = usize::from(region.bottom - region.top);
+            if let Some(layer) = picture {
+                // INVARIANT: layers exist only on unscaled surfaces, so the picture moves with its origin.
+                let origin = (
+                    u16::try_from(mapping.origin.0).ok()?,
+                    u16::try_from(mapping.origin.1).ok()?,
+                );
+                return Some(OutputView {
+                    picture: Some(layer.moved(origin)?.within(&region)?),
+                    region,
+                    stride: 0,
+                    data: Cow::Borrowed(&[]),
+                });
+            }
             let (stride, data) = if unscaled {
                 let stride = usize::from(surface.width) * BYTES_PER_PIXEL;
                 let start = usize::from(dirty.rect.top) * stride + usize::from(dirty.rect.left) * BYTES_PER_PIXEL;
@@ -1134,7 +1293,12 @@ impl Compositor {
                 );
                 (w * BYTES_PER_PIXEL, Cow::Owned(pixels))
             };
-            Some(OutputView { region, stride, data })
+            Some(OutputView {
+                region,
+                stride,
+                data,
+                picture: None,
+            })
         }))
     }
 
@@ -1166,7 +1330,7 @@ impl Compositor {
     fn materialize_desktop(&mut self, frame: Vec<DirtyRegion>, mut reserved: usize) {
         let mut dropped = 0;
         for dirty in frame {
-            let Some(surface) = self.surfaces.get(&dirty.surface_id) else {
+            let Some(surface) = self.surfaces.get_mut(&dirty.surface_id) else {
                 continue;
             };
             let Some((mapping, region, len)) = surface.project(&dirty.rect, self.output_width, self.output_height)
@@ -1181,6 +1345,7 @@ impl Compositor {
                 }
                 self.optional_bytes += len;
             }
+            surface.resolve(dirty.rect.left, dirty.rect.top, dirty.rect.right, dirty.rect.bottom);
             let data = if surface.unscaled(mapping) {
                 copy_region(
                     &surface.data,

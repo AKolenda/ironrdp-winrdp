@@ -1727,6 +1727,16 @@ impl RdpClient {
         self
     }
 
+    /// Leaves large H.264 pictures unconverted in the shared framebuffer, for a host whose GPU converts them.
+    ///
+    /// They are then in [`Framebuffer::pictures`](crate::framebuffer::Framebuffer::pictures) instead of its pixels, and
+    /// converting them costs nothing until the host asks for pixels. Needs [`Self::with_shared_framebuffer`].
+    #[must_use]
+    pub fn with_deferred_pictures(mut self) -> Self {
+        self.config.deferred_pictures = true;
+        self
+    }
+
     /// Use the single-monitor geometry available once the native window opens
     /// for the first connection and subsequent reconnects. A configured monitor
     /// topology takes precedence. The scale is a percentage in the range 100–500.
@@ -3483,6 +3493,7 @@ fn build_connector(
                 avc: h264_decoder.is_some(),
             };
             let mut egfx = GraphicsPipelineClient::new(Box::new(handler), h264_decoder);
+            egfx = egfx.with_deferred_pictures(config.deferred_pictures);
             #[cfg(feature = "parallel-graphics")]
             if config.parallel_graphics_enabled() {
                 egfx = egfx.with_progressive_tile_executor(Box::new(crate::progressive::TileWorkers));
@@ -7700,7 +7711,13 @@ async fn active_session(
                         let changed =
                             framebuffer
                                 .lock()
-                                .update_regions(image.data(), image.width(), image.height(), regions);
+                                .update_with_pictures(
+                                    image.data(),
+                                    image.pictures(),
+                                    image.width(),
+                                    image.height(),
+                                    regions,
+                                );
                         perf.account_conversion(converting.elapsed());
                         if changed
                             && !send_active_output_event(
