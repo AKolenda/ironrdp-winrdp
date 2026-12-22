@@ -56,6 +56,8 @@ pub struct PlaybackConfig {
     /// Output device.
     pub device: DeviceSelector,
     /// Audio kept buffered ahead of the device; higher values ride out more network jitter.
+    ///
+    /// Playback raises it up to 300 ms for as long as audio arrives too irregularly for it.
     pub latency: Duration,
 }
 
@@ -233,6 +235,8 @@ struct StreamShared {
     /// Frames that did not fit since the last device callback.
     dropped_frames: AtomicU64,
     underruns: AtomicU64,
+    /// The latency the playout controller settled on, for diagnostics.
+    target_ms: AtomicU64,
     /// Whether the stream's audio session applies the master volume, leaving only balance in software.
     session_volume: AtomicBool,
     /// Delay between the device callback and the moment its samples reach the speaker.
@@ -250,6 +254,7 @@ impl StreamShared {
             skipped_frames: AtomicU64::new(0),
             dropped_frames: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
+            target_ms: AtomicU64::new(0),
             session_volume: AtomicBool::new(false),
             device_latency_us: AtomicU64::new(0),
         }
@@ -350,6 +355,7 @@ struct Playout {
     consumer: HeapCons<i16>,
     controller: PlayoutController,
     channels: usize,
+    sample_rate: usize,
     startup_allowance: usize,
     scratch: Vec<i16>,
     shared: Arc<StreamShared>,
@@ -382,7 +388,12 @@ impl Playout {
             buffered -= discard;
         }
 
-        match self.controller.next_period(buffered, requested) {
+        let period = self.controller.next_period(buffered, requested);
+        let target_ms = self.controller.target() * 1000 / self.sample_rate.max(1);
+        self.shared
+            .target_ms
+            .store(u64::try_from(target_ms).unwrap_or(u64::MAX), Ordering::Relaxed);
+        match period {
             Period::Silence => data.fill(0),
             Period::Play { skip, consume } => {
                 if skip != 0 {
@@ -532,6 +543,7 @@ impl RdpsndBackend {
             consumer,
             controller: PlayoutController::new(sample_rate, self.latency),
             channels,
+            sample_rate: usize::try_from(sample_rate).unwrap_or(usize::MAX),
             startup_allowance: frames_in(self.latency.max(Duration::from_millis(100)), sample_rate),
             // A quarter of a second covers any device period in practice.
             scratch: Vec::with_capacity(frames_in(Duration::from_millis(250), sample_rate) * channels),
@@ -552,7 +564,13 @@ impl RdpsndBackend {
             })?
             .start(move || run_stream(&config, playout, &device_state, &volume));
 
-        debug!(?format, latency = ?self.latency, "Queued playback stream");
+        info!(
+            format = ?format.format,
+            channels = format.n_channels,
+            sample_rate = format.n_samples_per_sec,
+            latency = ?self.latency,
+            "Queued playback stream"
+        );
         self.stream = Some(ActiveStream {
             format: format.clone(),
             decoder,
@@ -833,9 +851,11 @@ fn run_stream(config: &StreamConfig, playout: Playout, shared: &Arc<StreamShared
                         shared.underruns.load(Ordering::Relaxed),
                     );
                     if skipped_now != skipped_frames || underruns_now != underruns {
-                        debug!(
+                        // Each sound ends with an underrun too, so a few of them are no fault.
+                        info!(
                             skipped_frames = skipped_now - skipped_frames,
                             underruns = underruns_now - underruns,
+                            target_ms = shared.target_ms.load(Ordering::Relaxed),
                             "Playback buffer corrections"
                         );
                         (skipped_frames, underruns) = (skipped_now, underruns_now);
@@ -930,6 +950,7 @@ mod tests {
             consumer,
             controller: PlayoutController::new(48_000, target),
             channels: 2,
+            sample_rate: 48_000,
             startup_allowance: frames_in(target.max(Duration::from_millis(100)), 48_000),
             scratch: Vec::new(),
             shared: Arc::new(StreamShared::new(

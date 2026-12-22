@@ -51,9 +51,71 @@ fn underrun_plays_what_is_left_then_rebuffers() {
 
     assert_eq!(controller.next_period(100, PERIOD), Period::Underrun { consume: 100 });
     assert!(controller.is_buffering());
-    // Playback resumes only once the target is buffered again.
+    // Playback resumes only once the target, which late audio raises, is buffered again.
     assert_eq!(controller.next_period(2_000, PERIOD), Period::Silence);
-    assert!(matches!(controller.next_period(4_800, PERIOD), Period::Play { .. }));
+    let target = controller.target();
+    assert!(4_800 < target);
+    assert!(matches!(controller.next_period(target, PERIOD), Period::Play { .. }));
+}
+
+/// Plays a stream sent in bursts of `burst` periods, each `burst` periods after the last, for `periods` periods.
+/// Returns the underruns in the first and second half.
+fn play_bursts(controller: &mut PlayoutController, burst: usize, periods: usize) -> [usize; 2] {
+    let mut buffered = 0;
+    let mut underruns = [0; 2];
+    for period in 0..periods {
+        if period % burst == 0 {
+            buffered += burst * PERIOD;
+        }
+        match controller.next_period(buffered, PERIOD) {
+            Period::Silence => {}
+            Period::Play { skip, consume } => buffered -= skip + consume,
+            Period::Underrun { consume } => {
+                buffered -= consume;
+                underruns[2 * period / periods] += 1;
+            }
+        }
+    }
+    underruns
+}
+
+// oracle: mutant fixed target, which underruns whenever blocks come further apart than it allows
+#[rstest]
+#[case::every_80_ms(8)]
+#[case::every_120_ms(12)]
+#[case::every_200_ms(20)]
+fn audio_arriving_in_bursts_stops_breaking_up(#[case] burst: usize) {
+    let mut controller = PlayoutController::new(RATE, Duration::from_millis(50));
+
+    let [_, later] = play_bursts(&mut controller, burst, 6_000);
+
+    assert_eq!(later, 0, "target {}", controller.target());
+}
+
+// oracle: mutant target raised when a sound ends, which delays every later one more
+#[test]
+fn separate_sounds_leave_the_target_alone() {
+    let mut controller = controller();
+    for _ in 0..20 {
+        controller.next_period(4_800, PERIOD);
+        controller.next_period(0, PERIOD);
+        settle(&mut controller, 0, 100);
+    }
+    assert_eq!(controller.target(), 4_800);
+}
+
+// oracle: mutant raised target kept for the rest of the session
+#[test]
+fn a_raised_target_falls_back_once_audio_arrives_steadily() {
+    let mut controller = PlayoutController::new(RATE, Duration::from_millis(50));
+    play_bursts(&mut controller, 20, 1_000);
+    assert!(4_800 < controller.target(), "target {}", controller.target());
+
+    // Ten minutes of audio arriving one period at a time.
+    let underruns = play_bursts(&mut controller, 1, 60_000);
+
+    assert_eq!(underruns, [0, 0]);
+    assert!(controller.target() < 3_600, "target {}", controller.target());
 }
 
 // oracle: mutant short sounds held back until more audio arrives

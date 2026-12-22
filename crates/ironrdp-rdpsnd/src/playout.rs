@@ -11,7 +11,11 @@
 //! - it discards a backlog far above the target at once, so a network stall does not leave audio
 //!   lagging behind video for the rest of the session. Audio already buffered when playback starts
 //!   (for example while the device was opening) is played rather than discarded, and drift
-//!   correction drains it.
+//!   correction drains it;
+//! - it raises the target when audio resumes soon after an underrun, by at least the time it was
+//!   late, and lowers it again while part of the buffer stays unused. A stream whose blocks arrive
+//!   less regularly than the configured target allows would otherwise break up for as long as it
+//!   plays. An underrun because the sound ended changes nothing.
 //!
 //! The controller only does arithmetic on frame counts; [`stretch`] resamples the frames it selects
 //! to the period length.
@@ -27,6 +31,15 @@ const LEVEL_FRACTION_BITS: u32 = 8;
 
 /// Fraction of a period added or removed while correcting drift (1/200, so 0.5%).
 const DRIFT_CORRECTION_DIVISOR: usize = 200;
+
+/// Highest target reached by raising it, unless the configured one is higher.
+const MAX_RAISED_TARGET: Duration = Duration::from_millis(300);
+
+/// Longest gap after an underrun that still counts as late audio rather than a new sound.
+const MAX_LATE: Duration = Duration::from_millis(500);
+
+/// Time without an underrun after which a raised target may be lowered.
+const SETTLED: Duration = Duration::from_secs(20);
 
 /// What the device callback does with one period.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +63,19 @@ enum State {
 pub struct PlayoutController {
     /// Buffer level to settle at, in frames.
     target: usize,
+    /// The target asked for, which `target` never falls below, and the one it is never raised above.
+    configured_target: usize,
+    max_target: usize,
+    /// Shortest tolerance and backlog, in frames.
+    min_tolerance: usize,
+    min_backlog: usize,
+    /// How long nothing has arrived since an underrun, in frames. `None` when no underrun waits for audio.
+    late: Option<usize>,
+    max_late: usize,
+    /// Frames played since the target last changed or an underrun, and the fewest left in the buffer meanwhile.
+    steady: usize,
+    unused: usize,
+    settled: usize,
     /// Distance from the target the smoothed level may drift before it is corrected, in frames.
     tolerance: usize,
     /// Level above which a backlog is discarded at once, in frames.
@@ -80,18 +106,61 @@ impl PlayoutController {
     pub fn new(sample_rate: u32, target: Duration) -> Self {
         let frames = |duration: Duration| frames_in(duration, sample_rate);
         let target = frames(target).max(1);
-        let tolerance = (target / 4).max(frames(Duration::from_millis(10)));
-        let backlog = target.max(frames(Duration::from_millis(200)));
-        Self {
+        let mut controller = Self {
             target,
-            tolerance,
-            resync_level: target + tolerance + backlog,
-            ceiling: target + tolerance + backlog,
+            configured_target: target,
+            max_target: target.max(frames(MAX_RAISED_TARGET)),
+            min_tolerance: frames(Duration::from_millis(10)),
+            min_backlog: frames(Duration::from_millis(200)),
+            late: None,
+            max_late: frames(MAX_LATE),
+            steady: 0,
+            unused: usize::MAX,
+            settled: frames(SETTLED),
+            tolerance: 0,
+            resync_level: 0,
+            ceiling: 0,
             state: State::Buffering,
             level: 0,
             buffering_level: 0,
             buffering_stalled: 0,
+        };
+        controller.set_target(target);
+        controller.ceiling = controller.resync_level;
+        controller
+    }
+
+    fn set_target(&mut self, target: usize) {
+        self.target = target;
+        self.tolerance = (target / 4).max(self.min_tolerance);
+        self.resync_level = target + self.tolerance + target.max(self.min_backlog);
+        self.steady = 0;
+        self.unused = usize::MAX;
+    }
+
+    /// Raises the target if audio that ran out has resumed soon enough to have been late.
+    fn note_late_audio(&mut self, buffered: usize, requested: usize) {
+        let Some(late) = self.late else {
+            return;
+        };
+        if buffered == 0 {
+            self.late = Some(late.saturating_add(requested)).filter(|late| *late <= self.max_late);
+            return;
         }
+        self.late = None;
+        let raised = self.target + late.max(self.configured_target / 2);
+        self.set_target(raised.min(self.max_target));
+    }
+
+    /// Lowers a raised target by half of what the buffer never needed.
+    fn note_unused_audio(&mut self, left: usize, played: usize) {
+        self.steady = self.steady.saturating_add(played);
+        self.unused = self.unused.min(left);
+        if self.steady < self.settled {
+            return;
+        }
+        let lowered = self.target - (self.unused / 2).min(self.target - self.configured_target);
+        self.set_target(lowered);
     }
 
     /// Target buffer level, in frames.
@@ -110,6 +179,7 @@ impl PlayoutController {
     /// The returned frame counts never exceed `buffered`.
     pub fn next_period(&mut self, buffered: usize, requested: usize) -> Period {
         if self.state == State::Buffering {
+            self.note_late_audio(buffered, requested);
             if buffered < self.target.max(requested) {
                 // A sound shorter than the target never fills the buffer: play what arrived once
                 // nothing more has come for as long as the target.
@@ -132,8 +202,11 @@ impl PlayoutController {
 
         if buffered < requested {
             self.state = State::Buffering;
+            self.late = Some(requested - buffered);
             return Period::Underrun { consume: buffered };
         }
+
+        self.note_unused_audio(buffered - requested, requested);
 
         // Exponential moving average; the level is non-negative, so the arithmetic stays unsigned.
         let sample = scaled(buffered);
