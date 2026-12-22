@@ -6,9 +6,9 @@
 
 use core::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use core::ptr;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::fs::{File, OpenOptions};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use ironrdp_egfx::decode::{DecodedFrame, DecoderError, DecoderResult, H264Decoder, Yuv420Frame, YuvMatrix};
@@ -43,9 +43,9 @@ const DRM_PRIME_2: u32 = 0x4000_0000;
 const EXPORT_READ_ONLY: u32 = 1;
 const EXPORT_SEPARATE_LAYERS: u32 = 4;
 
-/// Pictures that can stay on the GPU while later ones are decoded: the surface, the session's image, the host's frame
-/// and the GPU drawing it can each still use a different one.
-const SHARED_SURFACES: usize = 5;
+/// Pictures that can stay on the GPU while later ones are decoded: the surface, the session's image and the host's frame
+/// can each still show a different one, and the GPU can still be drawing a few more.
+const SHARED_SURFACES: usize = 8;
 
 type Display = *mut c_void;
 
@@ -504,13 +504,15 @@ struct Decoded {
 /// Decoded pictures and the decoding context for one picture size.
 struct Session {
     gpu: Arc<Gpu>,
-    /// Tells this session's surfaces from those of others, whose identifiers can be the same.
-    id: u64,
     context: u32,
     /// Every picture that can be a reference, one to decode into, one still to be read, and those shared.
     surfaces: Vec<u32>,
     /// One for each surface, which a shared picture clones for as long as it uses the surface.
     leases: Vec<Arc<()>>,
+    /// The surface after the one decoded into last, where the search for the next one starts.
+    ///
+    /// The GPU waits with writing to a surface for whatever still reads it, so the one unused the longest is best.
+    next: AtomicUsize,
     /// Where decoded pictures are copied for the CPU to read, when the driver cannot map them themselves.
     ///
     /// Locked while it is written and read.
@@ -522,12 +524,11 @@ struct Session {
 impl Session {
     fn new(gpu: Arc<Gpu>, sps: &Sps) -> DecoderResult<Self> {
         let (width, height) = (u32::from(sps.width_in_mbs) * 16, u32::from(sps.height_in_mbs) * 16);
-        static SESSIONS: AtomicU64 = AtomicU64::new(0);
         let mut session = Self {
-            id: SESSIONS.fetch_add(1, Ordering::Relaxed),
             context: INVALID_ID,
             surfaces: Vec::new(),
             leases: Vec::new(),
+            next: AtomicUsize::new(0),
             copy: OnceLock::new(),
             size_in_mbs: (sps.width_in_mbs, sps.height_in_mbs),
             max_references: sps.max_references,
@@ -578,11 +579,14 @@ impl Session {
         self.size_in_mbs == (sps.width_in_mbs, sps.height_in_mbs) && self.max_references == sps.max_references
     }
 
-    /// The surfaces that no reference and no shared picture uses, except `unread`.
+    /// The surfaces that no reference and no shared picture uses, except `unread`, starting with the one unused longest.
     fn free_surfaces(&self, references: &References, unread: Option<u32>) -> impl Iterator<Item = u32> {
-        self.surfaces
-            .iter()
-            .zip(&self.leases)
+        let next = self.next.load(Ordering::Relaxed);
+        let surfaces = self.surfaces.iter().zip(&self.leases);
+        surfaces
+            .clone()
+            .skip(next)
+            .chain(surfaces.take(next))
             .filter(|(_, lease)| Arc::strong_count(lease) == 1)
             .map(|(&surface, _)| surface)
             .filter(move |&surface| Some(surface) != unread)
@@ -636,11 +640,7 @@ impl Session {
     }
 
     /// Makes the decoded picture readable, and passes its planes to `read`.
-    fn read<T>(
-        &self,
-        picture: Decoded,
-        read: impl FnOnce(&nv12::Picture<'_>) -> DecoderResult<T>,
-    ) -> DecoderResult<T> {
+    fn read<T>(&self, picture: Decoded, read: impl FnOnce(&nv12::Picture<'_>) -> DecoderResult<T>) -> DecoderResult<T> {
         let gpu = Arc::clone(&self.gpu);
         if let Some(image) = self.derive(picture.surface) {
             return read_derived(&image, picture, read);
@@ -876,12 +876,6 @@ pub struct VaapiPicture {
 }
 
 impl VaapiPicture {
-    /// Identifies the memory the picture is in. Later pictures of the stream reuse it once this one is dropped, so an
-    /// import of it can serve them too.
-    pub fn memory_key(&self) -> (u64, u32) {
-        (self.session.id, self.decoded.surface)
-    }
-
     /// The number of the GPU's render node, as in `/dev/dri/renderD128`.
     pub fn render_node(&self) -> u32 {
         self.session.gpu.render_node
@@ -944,7 +938,8 @@ impl PictureSource for VaapiPicture {
 
     fn read(&self) -> DecoderResult<Yuv420Frame> {
         let mut planes = Yuv420Frame::default();
-        self.session.read(self.decoded, |picture| picture.copy_into(&mut planes))?;
+        self.session
+            .read(self.decoded, |picture| picture.copy_into(&mut planes))?;
         Ok(planes)
     }
 
@@ -1041,6 +1036,12 @@ impl VaapiH264Decoder {
             .free_surfaces(&self.references, unread.map(|picture| picture.surface))
             .next()
             .ok_or_else(|| DecoderError::msg("every H.264 surface is in use"))?;
+        let index = session
+            .surfaces
+            .iter()
+            .position(|&own| own == surface)
+            .unwrap_or_default();
+        session.next.store(index + 1, Ordering::Relaxed);
         let picture = picture_parameters(sps, pps, first, &self.references, surface, poc);
         let (lists_4x4, lists_8x8) = pps.scaling_lists(sps);
         let scaling = ScalingMatrices {

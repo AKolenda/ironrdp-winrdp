@@ -311,7 +311,7 @@ proptest! {
 fn a_large_picture_reaches_the_image_unconverted() {
     let mut sessions = Sessions::new();
     let everything = area(0, 0, WIDTH, HEIGHT);
-    sessions.send(&picture(1, 1, &[everything.clone()]));
+    sessions.send(&picture(1, 1, core::slice::from_ref(&everything)));
     assert!(sessions.frame(1));
 
     let image = &sessions.0[0].1;

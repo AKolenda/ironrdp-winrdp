@@ -364,7 +364,10 @@ fn intersection(a: &ExclusiveRectangle, b: &ExclusiveRectangle) -> Option<Exclus
 }
 
 /// The parts of `area` outside `hole`: above, below, left and right of it.
-fn difference(area: &ExclusiveRectangle, hole: &ExclusiveRectangle) -> impl Iterator<Item = ExclusiveRectangle> + use<> {
+fn difference(
+    area: &ExclusiveRectangle,
+    hole: &ExclusiveRectangle,
+) -> impl Iterator<Item = ExclusiveRectangle> + use<> {
     let part = |left, top, right, bottom| ExclusiveRectangle {
         left,
         top,

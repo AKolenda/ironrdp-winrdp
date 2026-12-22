@@ -266,7 +266,10 @@ impl Yuv420Frame {
         for (row, out) in self.y.chunks_exact_mut(columns).enumerate() {
             luma(row, out);
         }
-        let planes = self.u.chunks_exact_mut(chroma_columns).zip(self.v.chunks_exact_mut(chroma_columns));
+        let planes = self
+            .u
+            .chunks_exact_mut(chroma_columns)
+            .zip(self.v.chunks_exact_mut(chroma_columns));
         for (row, (u, v)) in planes.enumerate() {
             chroma(row, u, v);
         }

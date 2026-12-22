@@ -7708,16 +7708,13 @@ async fn active_session(
                             &desktop_damage_regions
                         };
                         let converting = Instant::now();
-                        let changed =
-                            framebuffer
-                                .lock()
-                                .update_with_pictures(
-                                    image.data(),
-                                    image.pictures(),
-                                    image.width(),
-                                    image.height(),
-                                    regions,
-                                );
+                        let changed = framebuffer.lock().update_with_pictures(
+                            image.data(),
+                            image.pictures(),
+                            image.width(),
+                            image.height(),
+                            regions,
+                        );
                         perf.account_conversion(converting.elapsed());
                         if changed
                             && !send_active_output_event(

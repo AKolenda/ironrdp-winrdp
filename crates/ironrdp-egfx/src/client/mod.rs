@@ -72,7 +72,7 @@ use ironrdp_graphics::rfx::{self, MessageDecoder as RfxMessageDecoder, TileDecod
 use ironrdp_graphics::zgfx;
 use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
 use ironrdp_pdu::{PduResult, decode_cursor, decode_err, pdu_other_err};
-use tracing::{debug, trace, warn};
+use tracing::{debug, info, trace, warn};
 
 mod held;
 
@@ -512,6 +512,8 @@ pub struct GraphicsPipelineClient {
     progressive_decoder: ProgressiveDecoder,
     rfx_decoder: RfxMessageDecoder,
     rfx_tiles: RfxTileDecoder,
+    /// Codecs the server has used, each logged the first time.
+    codecs_seen: Vec<Codec1Type>,
     /// Lifetime decode failures, used to throttle diagnostics.
     dropped_updates: u64,
 
@@ -575,6 +577,7 @@ impl GraphicsPipelineClient {
             progressive_decoder: ProgressiveDecoder::new(),
             rfx_decoder: RfxMessageDecoder::new(),
             rfx_tiles: RfxTileDecoder::new(),
+            codecs_seen: Vec::new(),
             dropped_updates: 0,
             decompressor: zgfx::Decompressor::new(),
             decompressed_buffer: Vec::new(),
@@ -1495,6 +1498,10 @@ impl GraphicsPipelineClient {
     }
 
     fn handle_wire_to_surface1(&mut self, pdu: crate::pdu::WireToSurface1Pdu) -> PduResult<()> {
+        if !self.codecs_seen.contains(&pdu.codec_id) {
+            info!(codec = ?pdu.codec_id, "The server started to use a graphics codec");
+            self.codecs_seen.push(pdu.codec_id);
+        }
         let surface = self
             .surfaces
             .get(&pdu.surface_id)
@@ -1681,7 +1688,10 @@ impl GraphicsPipelineClient {
 
         if self.deferred_pictures
             && !behind_held_commands
-            && self.h264_decoder.as_ref().is_some_and(|decoder| decoder.supports_yuv420())
+            && self
+                .h264_decoder
+                .as_ref()
+                .is_some_and(|decoder| decoder.supports_yuv420())
             && PictureLayers::worthwhile(&stream.rectangles)
         {
             return self.decode_avc420_deferred(surface_id, dest_rect, &stream);
@@ -1751,7 +1761,7 @@ impl GraphicsPipelineClient {
             return Ok(());
         };
         let picture = match decoder.decode_shared(stream.data) {
-            Some(decoded) => decoded.map_err(|e| pdu_other_err!("H.264 decode", source: e))?,
+            Some(shared) => shared.map_err(|e| pdu_other_err!("H.264 decode", source: e))?,
             None => {
                 // INVARIANT: `take_shared_picture` returns a picture nothing else holds.
                 if let Some(planes) = Arc::get_mut(&mut planes) {
@@ -1772,8 +1782,8 @@ impl GraphicsPipelineClient {
             right: rect.right.min(bounds.0),
             bottom: rect.bottom.min(bounds.1),
         });
-        let covered = dest_rect.right - dest_rect.left <= picture.width()
-            && dest_rect.bottom - dest_rect.top <= picture.height();
+        let covered =
+            dest_rect.right - dest_rect.left <= picture.width() && dest_rect.bottom - dest_rect.top <= picture.height();
         let layer = PictureLayer::new(picture.clone(), (0, 0), visible);
         if covered && self.compositor.show_picture(surface_id, layer).is_ok() {
             return Ok(());
@@ -1787,8 +1797,13 @@ impl GraphicsPipelineClient {
     fn take_shared_picture(&mut self) -> Arc<Yuv420Frame> {
         // The surface, the session's image, the host's frame and its GPU can each still show a different one.
         const KEPT: usize = 4;
-        let free = self.shared_pictures.iter().position(|picture| Arc::strong_count(picture) == 1);
-        let picture = free.map(|free| self.shared_pictures.swap_remove(free)).unwrap_or_default();
+        let free = self
+            .shared_pictures
+            .iter()
+            .position(|picture| Arc::strong_count(picture) == 1);
+        let picture = free
+            .map(|free| self.shared_pictures.swap_remove(free))
+            .unwrap_or_default();
         while KEPT <= self.shared_pictures.len() {
             self.shared_pictures.remove(0);
         }
@@ -2960,7 +2975,7 @@ fn copy_frame_region(frame_data: &[u8], frame_width: u32, region: &ExclusiveRect
 /// Integration tests exercising the public DVC API are in ironrdp-testsuite-core/tests/egfx/client.rs.
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     use ironrdp_pdu::codecs::rfx::progressive::TILE_FLAG_DIFFERENCE;
 

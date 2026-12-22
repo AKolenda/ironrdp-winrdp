@@ -763,7 +763,13 @@ impl Compositor {
         });
         self.release(previous);
         for rect in changed {
-            self.record_dirty(surface_id, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top);
+            self.record_dirty(
+                surface_id,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+            );
         }
         Ok(())
     }
@@ -1232,7 +1238,9 @@ impl Compositor {
         let (width, height) = (self.output_width, self.output_height);
         let parts = frame.into_iter().flat_map(|dirty| {
             // A region a picture covers in part becomes several views.
-            let surface = surfaces.get(&dirty.surface_id).filter(|surface| !surface.layers.is_empty());
+            let surface = surfaces
+                .get(&dirty.surface_id)
+                .filter(|surface| !surface.layers.is_empty());
             let mut parts: Vec<(DirtyRegion, Option<PictureLayer>)> = Vec::new();
             let Some(surface) = surface else {
                 return vec![(dirty, None)];
