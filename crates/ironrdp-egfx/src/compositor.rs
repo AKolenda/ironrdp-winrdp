@@ -1545,7 +1545,7 @@ impl Compositor {
 }
 
 /// Whether `outer` fully contains `inner`, both in the exclusive convention.
-fn covers(outer: &ExclusiveRectangle, inner: &ExclusiveRectangle) -> bool {
+pub(crate) fn covers(outer: &ExclusiveRectangle, inner: &ExclusiveRectangle) -> bool {
     outer.left <= inner.left && outer.top <= inner.top && outer.right >= inner.right && outer.bottom >= inner.bottom
 }
 

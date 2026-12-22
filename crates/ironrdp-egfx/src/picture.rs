@@ -16,6 +16,7 @@ use std::sync::{Arc, OnceLock};
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 use tracing::warn;
 
+use crate::avc444::{Avc444Layout, Yuv444Frame, v2_view_width};
 use crate::decode::{DecoderResult, Yuv420Frame};
 
 /// A smaller update is cheaper to convert than to keep a whole picture for.
@@ -37,6 +38,40 @@ pub struct SharedPicture(Shared);
 enum Shared {
     Planes(Arc<Yuv420Frame>),
     Source(Arc<Sourced>),
+    Views(Arc<Views>),
+}
+
+/// The two pictures an AVC444 one is sent as.
+///
+/// They are combined as [`Yuv444Frame`] does. A host that combines them itself needs no other picture for that.
+pub struct Views {
+    main: SharedPicture,
+    auxiliary: SharedPicture,
+    layout: Avc444Layout,
+    size: (u16, u16),
+    combined: OnceLock<Yuv444Frame>,
+}
+
+impl Views {
+    /// The picture with luma and a quarter of the chroma samples.
+    pub fn main(&self) -> &SharedPicture {
+        &self.main
+    }
+
+    /// The picture with the other chroma samples, in the places [`Self::layout`] gives them.
+    pub fn auxiliary(&self) -> &SharedPicture {
+        &self.auxiliary
+    }
+
+    pub fn layout(&self) -> Avc444Layout {
+        self.layout
+    }
+
+    /// Where the V samples start in the auxiliary picture's luma rows with [`Avc444Layout::V2`], which is after as many
+    /// U samples.
+    pub fn v2_half_width(&self) -> usize {
+        v2_view_width(self.auxiliary.width()) / 2
+    }
 }
 
 struct Sourced {
@@ -71,8 +106,75 @@ impl SharedPicture {
         })))
     }
 
+    /// Combines the views of an AVC444 update of `rectangles` on a surface of `size`.
+    ///
+    /// Returns `None` unless the views hold every sample the rectangles need.
+    pub(crate) fn from_views(
+        main: Self,
+        auxiliary: Self,
+        layout: Avc444Layout,
+        size: (u16, u16),
+        rectangles: &[ExclusiveRectangle],
+    ) -> Option<Self> {
+        let (width, height) = (usize::from(main.width()), usize::from(main.height()));
+        if (main.width(), main.height()) != (auxiliary.width(), auxiliary.height()) {
+            return None;
+        }
+        let holds = |rectangle: &ExclusiveRectangle| {
+            // The chroma filter works on whole blocks of two by two pixels.
+            let right = usize::from(rectangle.right.min(size.0)).next_multiple_of(2);
+            let bottom = usize::from(rectangle.bottom.min(size.1));
+            let auxiliary = match layout {
+                // Half of each row of macroblocks holds U, and the other half V.
+                Avc444Layout::V1 => bottom.next_multiple_of(16) <= height,
+                Avc444Layout::V2 => v2_view_width(main.width()) / 2 + right / 2 <= width,
+            };
+            auxiliary && right <= width && bottom.next_multiple_of(2) <= height
+        };
+        rectangles.iter().all(holds).then(|| {
+            Self(Shared::Views(Arc::new(Views {
+                main,
+                auxiliary,
+                layout,
+                size,
+                combined: OnceLock::new(),
+            })))
+        })
+    }
+
+    /// The views of an AVC444 picture, which a host has to combine.
+    pub fn views(&self) -> Option<&Views> {
+        match &self.0 {
+            Shared::Views(views) => Some(views),
+            Shared::Planes(_) | Shared::Source(_) => None,
+        }
+    }
+
+    /// Converts a region like [`Yuv420Frame::region_to_rgba_into`].
+    fn region_to_rgba_into(&self, region: &ExclusiveRectangle, rgba: &mut Vec<u8>) {
+        let Shared::Views(views) = &self.0 else {
+            self.planes().region_to_rgba_into(region, rgba);
+            return;
+        };
+        let combined = views.combined.get_or_init(|| {
+            let mut combined = Yuv444Frame::new(views.size.0, views.size.1);
+            let everything = ExclusiveRectangle {
+                left: 0,
+                top: 0,
+                right: views.size.0,
+                bottom: views.size.1,
+            };
+            let everything = core::slice::from_ref(&everything);
+            combined.apply_main_view(views.main.planes(), everything);
+            combined.apply_auxiliary_view(views.layout, views.auxiliary.planes(), everything);
+            combined
+        });
+        combined.to_rgba_into(region, rgba);
+    }
+
     pub fn width(&self) -> u16 {
         match &self.0 {
+            Shared::Views(views) => views.size.0,
             Shared::Planes(planes) => planes.width(),
             Shared::Source(sourced) => sourced.source.width(),
         }
@@ -80,6 +182,7 @@ impl SharedPicture {
 
     pub fn height(&self) -> u16 {
         match &self.0 {
+            Shared::Views(views) => views.size.1,
             Shared::Planes(planes) => planes.height(),
             Shared::Source(sourced) => sourced.source.height(),
         }
@@ -88,7 +191,7 @@ impl SharedPicture {
     /// Where the decoder left the picture, unless its planes are in memory only.
     pub fn source(&self) -> Option<&dyn PictureSource> {
         match &self.0 {
-            Shared::Planes(_) => None,
+            Shared::Planes(_) | Shared::Views(_) => None,
             Shared::Source(sourced) => Some(sourced.source.as_ref()),
         }
     }
@@ -96,8 +199,10 @@ impl SharedPicture {
     /// The decoded planes, to be converted like [`Yuv420Frame::to_rgba`] does.
     ///
     /// The first call copies them from [`Self::source`] if there is one. A picture that cannot be read is black.
+    /// Those of an AVC444 picture are its main view's, which lack three quarters of its chroma samples.
     pub fn planes(&self) -> &Yuv420Frame {
         match &self.0 {
+            Shared::Views(views) => views.main.planes(),
             Shared::Planes(planes) => planes,
             Shared::Source(sourced) => sourced.planes.get_or_init(|| {
                 sourced.source.read().unwrap_or_else(|error| {
@@ -120,6 +225,9 @@ impl SharedPicture {
 
     /// The bytes its planes take.
     pub(crate) fn allocated_bytes(&self) -> usize {
+        if let Shared::Views(views) = &self.0 {
+            return views.main.allocated_bytes() + views.auxiliary.allocated_bytes();
+        }
         let (width, height) = (usize::from(self.width()), usize::from(self.height()));
         width * height + 2 * width.div_ceil(2) * height.div_ceil(2)
     }
@@ -129,6 +237,7 @@ impl SharedPicture {
         match (&self.0, &other.0) {
             (Shared::Planes(a), Shared::Planes(b)) => Arc::ptr_eq(a, b),
             (Shared::Source(a), Shared::Source(b)) => Arc::ptr_eq(a, b),
+            (Shared::Views(a), Shared::Views(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -240,7 +349,7 @@ impl PictureLayer {
             right: area.right.saturating_sub(self.origin.0),
             bottom: area.bottom.saturating_sub(self.origin.1),
         };
-        self.picture.planes().region_to_rgba_into(&source, rgba);
+        self.picture.region_to_rgba_into(&source, rgba);
     }
 }
 

@@ -172,6 +172,10 @@ impl H264Decoder for BackgroundDecoder {
         self.ready().ok()?.decode_shared(data)
     }
 
+    fn decode_shared_pair(&mut self, first: &[u8], second: &[u8]) -> Option<DecoderResult<[SharedPicture; 2]>> {
+        self.ready().ok()?.decode_shared_pair(first, second)
+    }
+
     fn decode_yuv420_pair_into(
         &mut self,
         first: (&[u8], &mut Yuv420Frame),
@@ -263,6 +267,18 @@ impl H264Decoder for FallbackDecoder {
             shared.take().unwrap_or_else(|| {
                 let planes = decoder.decode_yuv420(data)?;
                 Ok(SharedPicture::new(planes.into()))
+            })
+        }))
+    }
+
+    fn decode_shared_pair(&mut self, first: &[u8], second: &[u8]) -> Option<DecoderResult<[SharedPicture; 2]>> {
+        let mut shared = Some(self.decoder.decode_shared_pair(first, second)?);
+        Some(self.decode_with(|decoder| {
+            // Software takes over failed pictures.
+            shared.take().unwrap_or_else(|| {
+                let (mut first_planes, mut second_planes) = Default::default();
+                decoder.decode_yuv420_pair_into((first, &mut first_planes), (second, &mut second_planes))?;
+                Ok([first_planes, second_planes].map(|planes| SharedPicture::new(planes.into())))
             })
         }))
     }

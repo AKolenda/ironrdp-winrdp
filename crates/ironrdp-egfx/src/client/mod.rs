@@ -79,12 +79,12 @@ mod held;
 pub use self::held::DecodeTimeouts;
 use self::held::{Avc444Views, DecoderKey, Held, HeldPicture, HeldQueue, HeldUpdate};
 use crate::CHANNEL_NAME;
-use crate::avc444::{Avc444Layout, Yuv444Frame};
+use crate::avc444::Yuv444Frame;
 use crate::cache::{
     CACHE_BYTES, CACHE_SLOTS, MAX_CACHE_IMPORT_ENTRIES, MAX_CACHE_IMPORT_ENTRY_BYTES, PersistentCacheStore,
     SMALL_CACHE_BYTES, SMALL_CACHE_SLOTS,
 };
-use crate::compositor::{Compositor, OutputUpdate, OutputView};
+use crate::compositor::{Compositor, OutputUpdate, OutputView, covers};
 use crate::decode::{
     DecodeStatus, DecodedFrame, DecodedPicture, DecoderError, DecoderFactory, DecoderResult, H264Decoder, Yuv420Frame,
 };
@@ -490,7 +490,7 @@ pub struct GraphicsPipelineClient {
     surface_h264_decoders: BTreeMap<u16, Option<Box<dyn H264Decoder>>>,
     /// Combined AVC444 picture of each surface, kept between updates so a luma-only or
     /// chroma-only update combines with what earlier ones left.
-    avc444_frames: BTreeMap<u16, Yuv444Frame>,
+    avc444_frames: BTreeMap<u16, Avc444Picture>,
     /// Pictures the YUV 4:2:0 decode path writes into, so each decode reuses the previous
     /// picture's planes. A decode overwrites the whole picture, so none of it is per surface.
     /// Index 0 is the AVC420 picture and the AVC444 main view, index 1 the AVC444 auxiliary view.
@@ -550,6 +550,32 @@ pub struct GraphicsPipelineClient {
     /// A held command is being applied, so an AVC420 picture it submits is held ahead of the others.
     releasing: bool,
     decode_timeouts: DecodeTimeouts,
+}
+
+/// The combined AVC444 picture of a surface.
+struct Avc444Picture {
+    /// Without the samples of `shown`. `None` until an update has to be combined here.
+    frame: Option<Yuv444Frame>,
+    /// The last update, when it is shown without combining its views here.
+    ///
+    /// They are combined once an update arrives that leaves some of its samples in use.
+    shown: Option<(SharedPicture, Vec<ExclusiveRectangle>)>,
+    /// Bytes reserved in the compositor.
+    reserved: usize,
+}
+
+impl Avc444Picture {
+    /// The combined picture of a `width` by `height` surface, with every update so far.
+    fn combine(&mut self, width: u16, height: u16) -> &mut Yuv444Frame {
+        let frame = self.frame.get_or_insert_with(|| Yuv444Frame::new(width, height));
+        if let Some((picture, rectangles)) = self.shown.take()
+            && let Some(views) = picture.views()
+        {
+            frame.apply_main_view(views.main().planes(), &rectangles);
+            frame.apply_auxiliary_view(views.layout(), views.auxiliary().planes(), &rectangles);
+        }
+        frame
+    }
 }
 
 impl GraphicsPipelineClient {
@@ -1432,8 +1458,8 @@ impl GraphicsPipelineClient {
     }
 
     fn release_avc444_frame(&mut self, surface_id: u16) {
-        if let Some(frame) = self.avc444_frames.remove(&surface_id) {
-            self.compositor.release_reservation(frame.allocated_bytes());
+        if let Some(picture) = self.avc444_frames.remove(&surface_id) {
+            self.compositor.release_reservation(picture.reserved);
         }
     }
 
@@ -1796,7 +1822,8 @@ impl GraphicsPipelineClient {
     /// A picture nothing shows any more, or a new one.
     fn take_shared_picture(&mut self) -> Arc<Yuv420Frame> {
         // The surface, the session's image, the host's frame and its GPU can each still show a different one.
-        const KEPT: usize = 4;
+        // An AVC444 picture is two of these.
+        const KEPT: usize = 8;
         let free = self
             .shared_pictures
             .iter()
@@ -2036,6 +2063,14 @@ impl GraphicsPipelineClient {
         views: &Avc444Views,
         (main, auxiliary): (Option<&[u8]>, Option<&[u8]>),
     ) -> PduResult<()> {
+        if let (Some(main), Some(auxiliary), Some(rectangles)) = (main, auxiliary, &views.main)
+            && self.deferred_pictures
+            && views.main == views.auxiliary
+            && PictureLayers::worthwhile(rectangles)
+        {
+            return self.decode_avc444_deferred(surface_id, views, rectangles, (main, auxiliary));
+        }
+
         // Taken before the decoder borrows `self`, and put back once the views are applied.
         let [mut main_scratch, mut auxiliary_scratch] = core::mem::take(&mut self.yuv420_scratch);
         let decoded = self.surface_h264_decoder(surface_id).and_then(|decoder| {
@@ -2061,6 +2096,82 @@ impl GraphicsPipelineClient {
         // Keep both pictures' planes for the next update.
         self.yuv420_scratch = [main_scratch, auxiliary_scratch];
         result
+    }
+
+    /// Decodes both views of an AVC444 update into pictures the surface can keep, and shows them there uncombined.
+    fn decode_avc444_deferred(
+        &mut self,
+        surface_id: u16,
+        views: &Avc444Views,
+        rectangles: &[ExclusiveRectangle],
+        (main, auxiliary): (&[u8], &[u8]),
+    ) -> PduResult<()> {
+        let mut planes = [self.take_shared_picture(), self.take_shared_picture()];
+        let decoder = self
+            .surface_h264_decoder(surface_id)?
+            .ok_or_else(|| pdu_other_err!("no H.264 decoder for AVC444"))?;
+        let [main, auxiliary] = match decoder.decode_shared_pair(main, auxiliary) {
+            Some(shared) => shared.map_err(|e| pdu_other_err!("H.264 decode", source: e))?,
+            None => {
+                let [main_planes, auxiliary_planes] = &mut planes;
+                // INVARIANT: `take_shared_picture` returns pictures nothing else holds.
+                if let (Some(main_planes), Some(auxiliary_planes)) =
+                    (Arc::get_mut(main_planes), Arc::get_mut(auxiliary_planes))
+                {
+                    decoder
+                        .decode_yuv420_pair_into((main, main_planes), (auxiliary, auxiliary_planes))
+                        .map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
+                }
+                planes.each_ref().map(|planes| SharedPicture::new(Arc::clone(planes)))
+            }
+        };
+        self.shared_pictures.extend(planes);
+
+        let size = self
+            .surfaces
+            .get(&surface_id)
+            .map(|surface| (surface.width, surface.height))
+            .ok_or_else(|| pdu_other_err!("unknown surface in WireToSurface1"))?;
+        self.avc444_picture(surface_id, size)?;
+        let combined = SharedPicture::from_views(main.clone(), auxiliary.clone(), views.layout(), size, rectangles);
+        let shown = combined.filter(|picture| {
+            let layer = PictureLayer::new(picture.clone(), (0, 0), rectangles.iter().cloned());
+            self.compositor.show_picture(surface_id, layer).is_ok()
+        });
+        let Some(shown) = shown else {
+            return self.combine_avc444(surface_id, views, Some(main.planes()), Some(auxiliary.planes()));
+        };
+        let picture = self.avc444_picture(surface_id, size)?;
+        let replaced = picture.shown.as_ref().is_none_or(|(_, earlier)| {
+            let covered = |earlier: &ExclusiveRectangle| rectangles.iter().any(|r| covers(r, earlier));
+            earlier.iter().all(covered)
+        });
+        if !replaced {
+            picture.combine(size.0, size.1);
+        }
+        picture.shown = Some((shown, rectangles.to_vec()));
+        Ok(())
+    }
+
+    /// The AVC444 picture of a surface, created if there is none yet.
+    fn avc444_picture(&mut self, surface_id: u16, (width, height): (u16, u16)) -> PduResult<&mut Avc444Picture> {
+        // The picture lives as long as the surface, so it is charged to the compositor's budget, and only for a surface
+        // the compositor accepted, whose dimensions it has bounded.
+        if !self.avc444_frames.contains_key(&surface_id) {
+            let reserved = Yuv444Frame::allocation_size(width, height);
+            if !self.compositor.reserve_for_surface(surface_id, reserved) {
+                return Err(pdu_other_err!("AVC444 picture exceeds the compositor budget"));
+            }
+            let picture = Avc444Picture {
+                frame: None,
+                shown: None,
+                reserved,
+            };
+            self.avc444_frames.insert(surface_id, picture);
+        }
+        self.avc444_frames
+            .get_mut(&surface_id)
+            .ok_or_else(|| pdu_other_err!("no AVC444 picture"))
     }
 
     /// Paints an AVC444 update from its decoded `frames`: the main view's picture, then the
@@ -2167,11 +2278,7 @@ impl GraphicsPipelineClient {
         auxiliary_view: Option<&Yuv420Frame>,
     ) -> PduResult<()> {
         let codec_id = views.codec_id;
-        let layout = if codec_id == Codec1Type::Avc444 {
-            Avc444Layout::V1
-        } else {
-            Avc444Layout::V2
-        };
+        let layout = views.layout();
         let (width, height) = self
             .surfaces
             .get(&surface_id)
@@ -2193,21 +2300,11 @@ impl GraphicsPipelineClient {
             return Err(pdu_other_err!("AVC444 chroma without a luma picture"));
         }
 
-        // The combined picture lives as long as the surface, so it is charged to the
-        // compositor's budget, and only for a surface the compositor accepted, whose
-        // dimensions it has bounded.
-        let frame = match self.avc444_frames.entry(surface_id) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                if !self
-                    .compositor
-                    .reserve_for_surface(surface_id, Yuv444Frame::allocation_size(width, height))
-                {
-                    return Err(pdu_other_err!("AVC444 picture exceeds the compositor budget"));
-                }
-                entry.insert(Yuv444Frame::new(width, height))
-            }
+        self.avc444_picture(surface_id, (width, height))?;
+        let Some(picture) = self.avc444_frames.get_mut(&surface_id) else {
+            return Err(pdu_other_err!("no AVC444 picture"));
         };
+        let frame = picture.combine(width, height);
         if let Some((rectangles, view)) = main {
             frame.apply_main_view(view, rectangles);
         }

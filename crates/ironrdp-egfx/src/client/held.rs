@@ -6,6 +6,7 @@ use std::collections::{BTreeSet, VecDeque};
 use ironrdp_core::{Encode as _, MonotonicInstant};
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 
+use crate::avc444::Avc444Layout;
 use crate::decode::{DecodedPicture, DecoderError, DecoderResult};
 use crate::pdu::{Codec1Type, GfxPdu};
 
@@ -106,6 +107,15 @@ pub(super) struct Avc444Views {
 }
 
 impl Avc444Views {
+    /// How the auxiliary view holds its samples.
+    pub(super) fn layout(&self) -> Avc444Layout {
+        if self.codec_id == Codec1Type::Avc444 {
+            Avc444Layout::V1
+        } else {
+            Avc444Layout::V2
+        }
+    }
+
     fn rectangle_count(&self) -> usize {
         self.main.iter().chain(&self.auxiliary).map(Vec::len).sum()
     }

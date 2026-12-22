@@ -630,6 +630,13 @@ pub trait H264Decoder: Send {
         None
     }
 
+    /// Decodes two consecutive pictures of the stream like [`H264Decoder::decode_shared`], for the views of an AVC444
+    /// update. Returns `None`, having done nothing with either, when it cannot share both.
+    fn decode_shared_pair(&mut self, first: &[u8], second: &[u8]) -> Option<DecoderResult<[SharedPicture; 2]>> {
+        let _ = (first, second);
+        None
+    }
+
     /// Whether [`H264Decoder::decode_yuv420`] is implemented.
     ///
     /// The graphics pipeline only advertises AVC444 for decoders that return `true`, or `true`

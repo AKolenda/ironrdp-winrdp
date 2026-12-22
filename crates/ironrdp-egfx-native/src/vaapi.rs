@@ -44,7 +44,7 @@ const EXPORT_READ_ONLY: u32 = 1;
 const EXPORT_SEPARATE_LAYERS: u32 = 4;
 
 /// Pictures that can stay on the GPU while later ones are decoded: the surface, the session's image and the host's frame
-/// can each still show a different one, and the GPU can still be drawing a few more.
+/// can each still show a different one, and the GPU can still be drawing a few more. An AVC444 picture is two of these.
 const SHARED_SURFACES: usize = 8;
 
 type Display = *mut c_void;
@@ -983,6 +983,30 @@ impl VaapiH264Decoder {
             .ok_or_else(|| DecoderError::msg("no H.264 decoding session"))
     }
 
+    /// Whether `count` more pictures can stay on the GPU.
+    ///
+    /// INVARIANT: at most `SHARED_SURFACES` are shared, so that every reference and the two views of an update always find
+    /// a surface, even if none of the shared ones is ever given back: a GPU that is lost while drawing keeps them.
+    fn can_share(&self, count: usize) -> bool {
+        self.session
+            .as_ref()
+            .is_none_or(|session| session.shared() + count <= SHARED_SURFACES)
+    }
+
+    /// Waits for a submitted picture and keeps it where it is.
+    fn share(&self, decoded: Decoded) -> DecoderResult<SharedPicture> {
+        let session = self.session()?;
+        session.finish(decoded.surface)?;
+        let lease = session
+            .lease(decoded.surface)
+            .ok_or_else(|| DecoderError::msg("no such H.264 surface"))?;
+        Ok(SharedPicture::from_source(Box::new(VaapiPicture {
+            session: Arc::clone(session),
+            decoded,
+            _lease: lease,
+        })))
+    }
+
     /// Gives the GPU the picture in `data` to decode, without waiting for it.
     ///
     /// `unread` is a picture submitted before that has yet to be read.
@@ -1106,26 +1130,19 @@ impl H264Decoder for VaapiH264Decoder {
     }
 
     fn decode_shared(&mut self, data: &[u8]) -> Option<DecoderResult<SharedPicture>> {
-        // INVARIANT: at most `SHARED_SURFACES` are shared, so that every reference and the two views of an update always
-        // find a surface, even while a GPU that is behind with drawing gives none of the shared ones back.
-        if let Some(session) = &self.session
-            && SHARED_SURFACES <= session.shared()
-        {
-            return None;
-        }
-        let shared = self.submit_picture(data, None).and_then(|decoded| {
-            let session = self.session()?;
-            session.finish(decoded.surface)?;
-            let lease = session
-                .lease(decoded.surface)
-                .ok_or_else(|| DecoderError::msg("no such H.264 surface"))?;
-            Ok(SharedPicture::from_source(Box::new(VaapiPicture {
-                session: Arc::clone(session),
-                decoded,
-                _lease: lease,
-            })))
-        });
-        Some(shared)
+        self.can_share(1).then(|| {
+            let decoded = self.submit_picture(data, None)?;
+            self.share(decoded)
+        })
+    }
+
+    fn decode_shared_pair(&mut self, first: &[u8], second: &[u8]) -> Option<DecoderResult<[SharedPicture; 2]>> {
+        self.can_share(2).then(|| {
+            // The GPU can work on the second one while the first is awaited. Both are part of the stream even if one fails.
+            let first = self.submit_picture(first, None);
+            let second = self.submit_picture(second, first.as_ref().ok().copied());
+            Ok([self.share(first?)?, self.share(second?)?])
+        })
     }
 
     fn supports_yuv420(&self) -> bool {

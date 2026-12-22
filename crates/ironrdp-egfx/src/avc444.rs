@@ -335,7 +335,7 @@ impl Yuv444Frame {
     }
 
     fn apply_auxiliary_v2(&mut self, view: &Yuv420Frame, area: &Area) {
-        let half_width = v2_view_width(view) / 2;
+        let half_width = v2_view_width(view.width()) / 2;
         let quarter_width = half_width / 2;
         for row in area.top..area.bottom {
             let line = row * self.stride;
@@ -417,8 +417,8 @@ struct Area {
 // views with this same width, so they cannot catch a server using another one (FreeRDP rounds the
 // surface width to 32 instead). A wrong width shows as wrong colors on surfaces whose width is an
 // odd number of macroblocks; check such a surface against a Windows server when changing this.
-fn v2_view_width(view: &Yuv420Frame) -> usize {
-    usize::from(view.width()).next_multiple_of(MACROBLOCK)
+pub(crate) fn v2_view_width(width: u16) -> usize {
+    usize::from(width).next_multiple_of(MACROBLOCK)
 }
 
 /// Writes each of `samples` to two columns of `out`, and the last one to a single column when `out` has an odd one left.

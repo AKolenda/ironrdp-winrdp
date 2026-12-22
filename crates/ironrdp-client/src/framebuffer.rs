@@ -13,8 +13,9 @@ use core::num::NonZeroU16;
 use core::time::Duration;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-pub use ironrdp_egfx::picture::PictureLayer;
+pub use ironrdp_egfx::avc444::Avc444Layout;
 use ironrdp_egfx::picture::PictureLayers;
+pub use ironrdp_egfx::picture::{PictureLayer, SharedPicture};
 use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle, Rectangle as _};
 use smallvec::SmallVec;
 

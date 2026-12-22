@@ -7,10 +7,11 @@ use ironrdp_dvc::DvcProcessor as _;
 use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
 use ironrdp_egfx::decode::{DecodedFrame, DecoderError, DecoderResult, H264Decoder, Yuv420Frame};
 use ironrdp_egfx::pdu::{
-    Avc420Region, CacheToSurfacePdu, CapabilitiesConfirmPdu, CapabilitiesV8Flags, CapabilitySet, Codec1Type, Color,
-    CreateSurfacePdu, DeleteSurfacePdu, EndFramePdu, GfxPdu, MapSurfaceToOutputPdu, MapSurfaceToScaledOutputPdu,
-    PixelFormat, Point, ResetGraphicsPdu, SolidFillPdu, StartFramePdu, SurfaceToCachePdu, SurfaceToSurfacePdu,
-    Timestamp, WireToSurface1Pdu, encode_avc420_bitmap_stream,
+    Avc420BitmapStream, Avc420Region, Avc444BitmapStream, CacheToSurfacePdu, CapabilitiesConfirmPdu,
+    CapabilitiesV8Flags, CapabilitySet, Codec1Type, Color, CreateSurfacePdu, DeleteSurfacePdu, Encoding, EndFramePdu,
+    GfxPdu, MapSurfaceToOutputPdu, MapSurfaceToScaledOutputPdu, PixelFormat, Point, QuantQuality, ResetGraphicsPdu,
+    SolidFillPdu, StartFramePdu, SurfaceToCachePdu, SurfaceToSurfacePdu, Timestamp, WireToSurface1Pdu,
+    encode_avc420_bitmap_stream,
 };
 use ironrdp_graphics::image_processing::PixelFormat as ImageFormat;
 use ironrdp_graphics::pointer::DecodedPointer;
@@ -19,6 +20,7 @@ use ironrdp_pdu::geometry::ExclusiveRectangle;
 use ironrdp_session::composite_graphics_pipeline;
 use ironrdp_session::image::DecodedImage;
 use proptest::prelude::*;
+use rstest::rstest;
 
 /// Just large enough that an update of most of it is left unconverted.
 const WIDTH: u16 = 480;
@@ -83,6 +85,42 @@ fn picture(surface_id: u16, seed: u8, areas: &[ExclusiveRectangle]) -> GfxPdu {
         pixel_format: PixelFormat::XRgb,
         destination_rectangle: area(0, 0, WIDTH, HEIGHT),
         bitmap_data: encode_avc420_bitmap_stream(&regions, &[0, 0, 0, 1, 0x65, seed]),
+    })
+}
+
+/// An AVC444 update, with the views `encoding` names.
+fn avc444(
+    surface_id: u16,
+    codec_id: Codec1Type,
+    encoding: Encoding,
+    seed: u8,
+    areas: [&[ExclusiveRectangle]; 2],
+) -> GfxPdu {
+    let data = [[0, 0, 0, 1, 0x65, seed], [0, 0, 0, 1, 0x65, seed.wrapping_add(77)]];
+    let view = |index: usize| Avc420BitmapStream {
+        rectangles: areas[index].to_vec(),
+        quant_qual_vals: areas[index]
+            .iter()
+            .map(|_| QuantQuality {
+                quantization_parameter: 22,
+                progressive: false,
+                quality: 100,
+            })
+            .collect(),
+        data: &data[index],
+    };
+    let both = encoding == Encoding::LUMA_AND_CHROMA;
+    let stream = Avc444BitmapStream {
+        encoding,
+        stream1: view(usize::from(encoding == Encoding::CHROMA)),
+        stream2: both.then(|| view(1)),
+    };
+    GfxPdu::WireToSurface1(WireToSurface1Pdu {
+        surface_id,
+        codec_id,
+        pixel_format: PixelFormat::XRgb,
+        destination_rectangle: area(0, 0, WIDTH, HEIGHT),
+        bitmap_data: encode_vec(&stream).expect("encodes"),
     })
 }
 
@@ -168,8 +206,25 @@ fn any_point() -> impl Strategy<Value = Point> {
 
 fn any_step() -> impl Strategy<Value = Step> {
     let surface = 1u16..=2;
-    let nearly_all = (0u16..40, 0u16..40).prop_map(|(x, y)| area(x, y, WIDTH - y, HEIGHT - x));
+    let nearly_all = (0u16..40, 0u16..40)
+        .prop_map(|(x, y)| area(x, y, WIDTH - y, HEIGHT - x))
+        .boxed();
+    let codec = prop_oneof![Just(Codec1Type::Avc444), Just(Codec1Type::Avc444v2)];
+    let views = prop_oneof![
+        6 => Just(Encoding::LUMA_AND_CHROMA),
+        1 => Just(Encoding::LUMA),
+        1 => Just(Encoding::CHROMA),
+    ];
     let graphics = prop_oneof![
+        4 => (surface.clone(), codec.clone(), any::<u8>(), nearly_all.clone())
+            .prop_map(|(id, codec, seed, area)| {
+                let areas = [area];
+                avc444(id, codec, Encoding::LUMA_AND_CHROMA, seed, [&areas, &areas])
+            }),
+        2 => (surface.clone(), codec, views, any::<u8>(), any_area(), any_area())
+            .prop_map(|(id, codec, encoding, seed, main, auxiliary)| {
+                avc444(id, codec, encoding, seed, [&[main], &[auxiliary]])
+            }),
         3 => (surface.clone(), any::<u8>(), nearly_all).prop_map(|(id, seed, area)| picture(id, seed, &[area])),
         2 => (surface.clone(), any::<u8>(), prop::collection::vec(any_area(), 1..4))
             .prop_map(|(id, seed, areas)| picture(id, seed, &areas)),
@@ -319,6 +374,18 @@ fn a_large_picture_reaches_the_image_unconverted() {
     assert_eq!(rectangles, [&everything]);
     assert!(image.data().iter().all(|&byte| byte == 0), "no pixel was written");
 
+    let views = avc444(
+        1,
+        Codec1Type::Avc444v2,
+        Encoding::LUMA_AND_CHROMA,
+        5,
+        [core::slice::from_ref(&everything); 2],
+    );
+    sessions.send(&views);
+    assert!(sessions.frame(4));
+    let shown: Vec<_> = sessions.0[0].1.pictures().iter().collect();
+    assert!(shown.len() == 1 && shown[0].picture().views().is_some());
+
     // The next picture replaces it, and so does deleting its surface and drawing on another.
     sessions.send(&picture(1, 2, &[everything]));
     assert!(sessions.frame(2));
@@ -334,4 +401,30 @@ fn a_small_update_is_converted_at_once() {
     sessions.send(&picture(1, 1, &[area(10, 10, 200, 60)]));
     assert!(sessions.frame(1));
     assert!(sessions.0[0].1.pictures().is_empty());
+}
+
+// oracle: mutant an update left uncombined that is forgotten while a later one still builds on part of it
+#[rstest]
+#[case::avc444(Codec1Type::Avc444)]
+#[case::avc444v2(Codec1Type::Avc444v2)]
+fn a_chroma_update_builds_on_what_an_uncovered_picture_left(#[case] codec: Codec1Type) {
+    let mut sessions = Sessions::new();
+    let both = |seed, area: &ExclusiveRectangle| {
+        avc444(
+            1,
+            codec,
+            Encoding::LUMA_AND_CHROMA,
+            seed,
+            [core::slice::from_ref(area); 2],
+        )
+    };
+    sessions.send(&both(1, &area(0, 0, WIDTH, HEIGHT)));
+    assert!(sessions.frame(1));
+    sessions.send(&both(2, &area(32, 32, WIDTH, HEIGHT)));
+    assert!(sessions.frame(2));
+
+    // The top left corner still has the luma of the first picture.
+    let corner = area(0, 0, 64, 64);
+    sessions.send(&avc444(1, codec, Encoding::CHROMA, 3, [&[], &[corner]]));
+    assert!(sessions.frame(3));
 }
