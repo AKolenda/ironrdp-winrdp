@@ -7,11 +7,13 @@
 use core::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use core::ptr;
 use std::fs::{File, OpenOptions};
-use std::os::fd::AsRawFd as _;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use ironrdp_egfx::decode::{DecodedFrame, DecoderError, DecoderResult, H264Decoder, Yuv420Frame, YuvMatrix};
 use ironrdp_egfx::pdu::{avc_to_annex_b_into, is_avc_format};
+use ironrdp_egfx::picture::{PictureSource, SharedPicture};
 use libloading::Library;
 use tracing::{debug, trace};
 
@@ -37,6 +39,13 @@ const PICTURE_SHORT_TERM: u32 = 8;
 const PICTURE_LONG_TERM: u32 = 16;
 const FOURCC_NV12: u32 = u32::from_le_bytes(*b"NV12");
 const LSB_FIRST: u32 = 1;
+const DRM_PRIME_2: u32 = 0x4000_0000;
+const EXPORT_READ_ONLY: u32 = 1;
+const EXPORT_SEPARATE_LAYERS: u32 = 4;
+
+/// Pictures that can stay on the GPU while later ones are decoded: the surface, the session's image, the host's frame
+/// and the GPU drawing it can each still use a different one.
+const SHARED_SURFACES: usize = 5;
 
 type Display = *mut c_void;
 
@@ -219,6 +228,59 @@ impl Image {
     };
 }
 
+/// `VADRMPRIMESurfaceDescriptor`
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PrimeDescriptor {
+    fourcc: u32,
+    width: u32,
+    height: u32,
+    object_count: u32,
+    objects: [PrimeObject; 4],
+    layer_count: u32,
+    layers: [PrimeLayer; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PrimeObject {
+    descriptor: c_int,
+    size: u32,
+    modifier: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PrimeLayer {
+    format: u32,
+    plane_count: u32,
+    objects: [u32; 4],
+    offsets: [u32; 4],
+    pitches: [u32; 4],
+}
+
+impl PrimeDescriptor {
+    const EMPTY: Self = Self {
+        fourcc: 0,
+        width: 0,
+        height: 0,
+        object_count: 0,
+        objects: [PrimeObject {
+            descriptor: -1,
+            size: 0,
+            modifier: 0,
+        }; 4],
+        layer_count: 0,
+        layers: [PrimeLayer {
+            format: 0,
+            plane_count: 0,
+            objects: [0; 4],
+            offsets: [0; 4],
+            pitches: [0; 4],
+        }; 4],
+    };
+}
+
 /// `VAConfigAttrib`
 #[repr(C)]
 struct ConfigAttribute {
@@ -241,6 +303,8 @@ const _: () = {
     assert!(size_of::<ImageFormat>() == 48);
     assert!(size_of::<Image>() == 120);
     assert!(core::mem::offset_of!(Image, offsets) == 80);
+    assert!(size_of::<PrimeDescriptor>() == 312);
+    assert!(core::mem::offset_of!(PrimeDescriptor, layers) == 84);
 };
 
 macro_rules! functions {
@@ -301,6 +365,7 @@ functions! {
     get_image: c"vaGetImage" fn(Display, u32, c_int, c_int, c_uint, c_uint, u32) -> c_int;
     map_buffer: c"vaMapBuffer" fn(Display, u32, *mut *mut c_void) -> c_int;
     unmap_buffer: c"vaUnmapBuffer" fn(Display, u32) -> c_int;
+    export_surface: c"vaExportSurfaceHandle" fn(Display, u32, u32, u32, *mut c_void) -> c_int;
 }
 
 /// A GPU that decodes H.264.
@@ -308,6 +373,7 @@ struct Gpu {
     va: Functions,
     display: Display,
     config: u32,
+    render_node: u32,
     // INVARIANT: open as long as `display`, which uses its descriptor.
     _node: File,
 }
@@ -339,7 +405,7 @@ impl Gpu {
             };
             // Each attempt loads its own handles, which only counts references after the first.
             let va = Functions::load().map_err(|error| DecoderError::new("VA-API is not installed", error))?;
-            match Self::open_node(va, node) {
+            match Self::open_node(va, node, number) {
                 Ok(gpu) => {
                     // SAFETY: `display` is initialized, and the string lives as long as it does.
                     let vendor = unsafe { (gpu.va.vendor)(gpu.display) };
@@ -361,7 +427,7 @@ impl Gpu {
         Err(failure)
     }
 
-    fn open_node(va: Functions, node: File) -> DecoderResult<Self> {
+    fn open_node(va: Functions, node: File, render_node: u32) -> DecoderResult<Self> {
         // SAFETY: The descriptor is open, and `node` keeps it so for the life of the display.
         let display = unsafe { (va.display)(node.as_raw_fd()) };
         if display.is_null() {
@@ -377,6 +443,7 @@ impl Gpu {
             va,
             display,
             config: INVALID_ID,
+            render_node,
             _node: node,
         };
         let (mut major, mut minor) = (0, 0);
@@ -437,11 +504,17 @@ struct Decoded {
 /// Decoded pictures and the decoding context for one picture size.
 struct Session {
     gpu: Arc<Gpu>,
+    /// Tells this session's surfaces from those of others, whose identifiers can be the same.
+    id: u64,
     context: u32,
-    /// Every picture that can be a reference, one to decode into, and one still to be read.
+    /// Every picture that can be a reference, one to decode into, one still to be read, and those shared.
     surfaces: Vec<u32>,
+    /// One for each surface, which a shared picture clones for as long as it uses the surface.
+    leases: Vec<Arc<()>>,
     /// Where decoded pictures are copied for the CPU to read, when the driver cannot map them themselves.
-    copy: Option<Image>,
+    ///
+    /// Locked while it is written and read.
+    copy: OnceLock<Mutex<Image>>,
     size_in_mbs: (u16, u16),
     max_references: u8,
 }
@@ -449,18 +522,21 @@ struct Session {
 impl Session {
     fn new(gpu: Arc<Gpu>, sps: &Sps) -> DecoderResult<Self> {
         let (width, height) = (u32::from(sps.width_in_mbs) * 16, u32::from(sps.height_in_mbs) * 16);
+        static SESSIONS: AtomicU64 = AtomicU64::new(0);
         let mut session = Self {
+            id: SESSIONS.fetch_add(1, Ordering::Relaxed),
             context: INVALID_ID,
             surfaces: Vec::new(),
-            copy: None,
+            leases: Vec::new(),
+            copy: OnceLock::new(),
             size_in_mbs: (sps.width_in_mbs, sps.height_in_mbs),
             max_references: sps.max_references,
             gpu,
         };
         let gpu = &session.gpu;
 
-        let count = u32::from(sps.max_references.max(1)) + 2;
-        let mut surfaces = vec![INVALID_ID; usize::from(sps.max_references.max(1)) + 2];
+        let mut surfaces = vec![INVALID_ID; usize::from(sps.max_references.max(1)) + 2 + SHARED_SURFACES];
+        let count = u32::try_from(surfaces.len()).map_err(|_| DecoderError::msg("too many H.264 surfaces"))?;
         // SAFETY: `surfaces` has room for `count` identifiers, and no attributes are passed.
         let status = unsafe {
             (gpu.va.create_surfaces)(
@@ -475,6 +551,7 @@ impl Session {
             )
         };
         gpu.check("vaCreateSurfaces", status)?;
+        session.leases = surfaces.iter().map(|_| Arc::new(())).collect();
         session.surfaces = surfaces;
 
         let gpu = &session.gpu;
@@ -501,14 +578,28 @@ impl Session {
         self.size_in_mbs == (sps.width_in_mbs, sps.height_in_mbs) && self.max_references == sps.max_references
     }
 
-    /// A surface that no reference uses, and that is not `unread`.
-    fn free_surface(&self, references: &References, unread: Option<u32>) -> DecoderResult<u32> {
+    /// The surfaces that no reference and no shared picture uses, except `unread`.
+    fn free_surfaces(&self, references: &References, unread: Option<u32>) -> impl Iterator<Item = u32> {
         self.surfaces
             .iter()
-            .copied()
-            .filter(|&surface| Some(surface) != unread)
-            .find(|&surface| references.pictures().iter().all(|r| r.surface != surface))
-            .ok_or_else(|| DecoderError::msg("every H.264 surface is in use"))
+            .zip(&self.leases)
+            .filter(|(_, lease)| Arc::strong_count(lease) == 1)
+            .map(|(&surface, _)| surface)
+            .filter(move |&surface| Some(surface) != unread)
+            .filter(|&surface| references.pictures().iter().all(|r| r.surface != surface))
+    }
+
+    fn lease(&self, surface: u32) -> Option<Arc<()>> {
+        let index = self.surfaces.iter().position(|&own| own == surface)?;
+        self.leases.get(index).cloned()
+    }
+
+    /// Waits until the GPU has decoded the picture in `surface`.
+    fn finish(&self, surface: u32) -> DecoderResult<()> {
+        let gpu = &self.gpu;
+        // SAFETY: The surface belongs to this display.
+        let status = unsafe { (gpu.va.sync_surface)(gpu.display, surface) };
+        gpu.check("vaSyncSurface", status)
     }
 
     fn decode(
@@ -546,7 +637,7 @@ impl Session {
 
     /// Makes the decoded picture readable, and passes its planes to `read`.
     fn read<T>(
-        &mut self,
+        &self,
         picture: Decoded,
         read: impl FnOnce(&nv12::Picture<'_>) -> DecoderResult<T>,
     ) -> DecoderResult<T> {
@@ -554,17 +645,22 @@ impl Session {
         if let Some(image) = self.derive(picture.surface) {
             return read_derived(&image, picture, read);
         }
-        if self.copy.is_none() {
+        if self.copy.get().is_none() {
             debug!("The driver cannot map H.264 pictures, copying them instead");
-            self.copy = Some(self.create_copy()?);
+            let image = self.create_copy()?;
+            if let Err(second) = self.copy.set(Mutex::new(image)) {
+                // Another thread was faster.
+                let second = second.into_inner().unwrap_or_else(PoisonError::into_inner);
+                // SAFETY: The image belongs to this display and is not mapped.
+                unsafe { (gpu.va.destroy_image)(gpu.display, second.id) };
+            }
         }
-        // SAFETY: The surface belongs to this display.
-        let status = unsafe { (gpu.va.sync_surface)(gpu.display, picture.surface) };
-        gpu.check("vaSyncSurface", status)?;
+        self.finish(picture.surface)?;
         let image = self
             .copy
-            .as_ref()
+            .get()
             .ok_or_else(|| DecoderError::msg("no image to copy the H.264 picture into"))?;
+        let image = image.lock().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: The image has the size of the surface, which the rectangle covers.
         let status = unsafe {
             (gpu.va.get_image)(
@@ -578,14 +674,14 @@ impl Session {
             )
         };
         gpu.check("vaGetImage", status)?;
-        read_image(&gpu, image, picture, read)
+        read_image(&gpu, &image, picture, read)
     }
 
     /// The surface's own memory as an image, which saves the driver a copy.
     ///
     /// Returns `None` when the driver has no layout to map.
     fn derive(&self, surface: u32) -> Option<DerivedImage<'_>> {
-        if self.copy.is_some() {
+        if self.copy.get().is_some() {
             return None;
         }
         let gpu = &*self.gpu;
@@ -683,7 +779,8 @@ fn read_image<T>(
 impl Drop for Session {
     fn drop(&mut self) {
         let gpu = &self.gpu;
-        if let Some(image) = &self.copy {
+        if let Some(image) = self.copy.get_mut() {
+            let image = image.get_mut().unwrap_or_else(PoisonError::into_inner);
             // SAFETY: The image belongs to this display and is not mapped.
             unsafe { (gpu.va.destroy_image)(gpu.display, image.id) };
         }
@@ -749,7 +846,111 @@ pub struct VaapiH264Decoder {
     annex_b: Vec<u8>,
     parameter_sets: ParameterSets,
     references: References,
-    session: Option<Session>,
+    session: Option<Arc<Session>>,
+}
+
+/// Memory of a decoded picture that other GPU interfaces can import.
+#[derive(Debug)]
+pub struct DmabufPicture {
+    /// The memory holding both planes.
+    pub memory: OwnedFd,
+    /// Its size in bytes.
+    pub length: u64,
+    /// How the picture is laid out in it, as a Linux DRM format modifier.
+    pub modifier: u64,
+    /// Width and height the planes are allocated for, which can exceed the picture shown.
+    pub size: (u32, u32),
+    /// Offset and bytes per row of the luma plane, one byte a pixel.
+    pub luma: (u32, u32),
+    /// Offset and bytes per row of the chroma plane, a U and a V byte for each four pixels.
+    pub chroma: (u32, u32),
+}
+
+/// A picture the GPU decoded and still holds.
+///
+/// It is the [`SharedPicture::source`] of the pictures [`VaapiH264Decoder`] shares.
+pub struct VaapiPicture {
+    session: Arc<Session>,
+    decoded: Decoded,
+    _lease: Arc<()>,
+}
+
+impl VaapiPicture {
+    /// Identifies the memory the picture is in. Later pictures of the stream reuse it once this one is dropped, so an
+    /// import of it can serve them too.
+    pub fn memory_key(&self) -> (u64, u32) {
+        (self.session.id, self.decoded.surface)
+    }
+
+    /// The number of the GPU's render node, as in `/dev/dri/renderD128`.
+    pub fn render_node(&self) -> u32 {
+        self.session.gpu.render_node
+    }
+
+    /// Where the picture starts within its planes, in pixels. Both are even.
+    pub fn crop_origin(&self) -> (u16, u16) {
+        (self.decoded.crop_origin.0 & !1, self.decoded.crop_origin.1 & !1)
+    }
+
+    /// Exports the memory the picture is in. The GPU has finished writing it.
+    pub fn export(&self) -> DecoderResult<DmabufPicture> {
+        let gpu = &self.session.gpu;
+        let mut exported = PrimeDescriptor::EMPTY;
+        // SAFETY: The surface belongs to this display, and `exported` is the descriptor this memory type fills in.
+        let status = unsafe {
+            (gpu.va.export_surface)(
+                gpu.display,
+                self.decoded.surface,
+                DRM_PRIME_2,
+                EXPORT_READ_ONLY | EXPORT_SEPARATE_LAYERS,
+                (&raw mut exported).cast(),
+            )
+        };
+        gpu.check("vaExportSurfaceHandle", status)?;
+        let mut objects = exported.objects.iter().take(size(exported.object_count)).map(|object| {
+            // SAFETY: libva hands over ownership of each descriptor it fills in.
+            (unsafe { OwnedFd::from_raw_fd(object.descriptor) }, *object)
+        });
+        let first = objects.next();
+        // Any others are closed here.
+        let single = objects.count() == 0;
+        let [luma, chroma, ..] = exported.layers;
+        let expected = single
+            && exported.fourcc == FOURCC_NV12
+            && exported.layer_count == 2
+            && (luma.plane_count, chroma.plane_count) == (1, 1);
+        match first {
+            Some((memory, object)) if expected => Ok(DmabufPicture {
+                memory,
+                length: object.size.into(),
+                modifier: object.modifier,
+                size: (exported.width, exported.height),
+                luma: (luma.offsets[0], luma.pitches[0]),
+                chroma: (chroma.offsets[0], chroma.pitches[0]),
+            }),
+            _ => Err(DecoderError::msg("the GPU's picture has an unexpected layout")),
+        }
+    }
+}
+
+impl PictureSource for VaapiPicture {
+    fn width(&self) -> u16 {
+        self.decoded.shown.0
+    }
+
+    fn height(&self) -> u16 {
+        self.decoded.shown.1
+    }
+
+    fn read(&self) -> DecoderResult<Yuv420Frame> {
+        let mut planes = Yuv420Frame::default();
+        self.session.read(self.decoded, |picture| picture.copy_into(&mut planes))?;
+        Ok(planes)
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
 }
 
 impl VaapiH264Decoder {
@@ -776,9 +977,9 @@ impl VaapiH264Decoder {
         self.session()?.read(picture, read)
     }
 
-    fn session(&mut self) -> DecoderResult<&mut Session> {
+    fn session(&self) -> DecoderResult<&Arc<Session>> {
         self.session
-            .as_mut()
+            .as_ref()
             .ok_or_else(|| DecoderError::msg("no H.264 decoding session"))
     }
 
@@ -828,7 +1029,7 @@ impl VaapiH264Decoder {
             }
             self.session = None;
             self.references.clear();
-            self.session = Some(Session::new(Arc::clone(&self.gpu), sps)?);
+            self.session = Some(Arc::new(Session::new(Arc::clone(&self.gpu), sps)?));
         }
         let session = self
             .session
@@ -836,7 +1037,10 @@ impl VaapiH264Decoder {
             .ok_or_else(|| DecoderError::msg("no H.264 decoding session"))?;
 
         let poc = self.references.begin(sps, first)?;
-        let surface = session.free_surface(&self.references, unread.map(|picture| picture.surface))?;
+        let surface = session
+            .free_surfaces(&self.references, unread.map(|picture| picture.surface))
+            .next()
+            .ok_or_else(|| DecoderError::msg("every H.264 surface is in use"))?;
         let picture = picture_parameters(sps, pps, first, &self.references, surface, poc);
         let (lists_4x4, lists_8x8) = pps.scaling_lists(sps);
         let scaling = ScalingMatrices {
@@ -893,6 +1097,28 @@ impl H264Decoder for VaapiH264Decoder {
         let session = self.session()?;
         session.read(first, |picture| picture.copy_into(first_out))?;
         session.read(second, |picture| picture.copy_into(second_out))
+    }
+
+    fn decode_shared(&mut self, data: &[u8]) -> Option<DecoderResult<SharedPicture>> {
+        // Keep enough surfaces for the next pictures when nothing gives these back.
+        if let Some(session) = &self.session
+            && session.free_surfaces(&self.references, None).count() <= 2
+        {
+            return None;
+        }
+        let shared = self.submit_picture(data, None).and_then(|decoded| {
+            let session = self.session()?;
+            session.finish(decoded.surface)?;
+            let lease = session
+                .lease(decoded.surface)
+                .ok_or_else(|| DecoderError::msg("no such H.264 surface"))?;
+            Ok(SharedPicture::from_source(Box::new(VaapiPicture {
+                session: Arc::clone(session),
+                decoded,
+                _lease: lease,
+            })))
+        });
+        Some(shared)
     }
 
     fn supports_yuv420(&self) -> bool {

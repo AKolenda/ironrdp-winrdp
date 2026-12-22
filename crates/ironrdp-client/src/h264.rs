@@ -9,6 +9,9 @@ use core::time::Duration;
 use std::sync::{Arc, mpsc};
 
 use ironrdp_egfx::decode::{DecodedFrame, DecoderError, DecoderResult, H264Decoder, Yuv420Frame};
+use ironrdp_egfx::picture::SharedPicture;
+#[cfg(all(target_os = "linux", feature = "vaapi"))]
+pub use ironrdp_egfx_native::{DmabufPicture, VaapiPicture};
 #[cfg(all(target_os = "linux", feature = "vaapi"))]
 use tracing::debug;
 use tracing::warn;
@@ -165,6 +168,10 @@ impl H264Decoder for BackgroundDecoder {
         self.ready()?.decode_yuv420_into(data, out)
     }
 
+    fn decode_shared(&mut self, data: &[u8]) -> Option<DecoderResult<SharedPicture>> {
+        self.ready().ok()?.decode_shared(data)
+    }
+
     fn decode_yuv420_pair_into(
         &mut self,
         first: (&[u8], &mut Yuv420Frame),
@@ -247,6 +254,17 @@ impl H264Decoder for FallbackDecoder {
 
     fn decode_yuv420_into(&mut self, data: &[u8], out: &mut Yuv420Frame) -> DecoderResult<()> {
         self.decode_with(|decoder| decoder.decode_yuv420_into(data, out))
+    }
+
+    fn decode_shared(&mut self, data: &[u8]) -> Option<DecoderResult<SharedPicture>> {
+        let mut shared = Some(self.decoder.decode_shared(data)?);
+        Some(self.decode_with(|decoder| {
+            // Software takes over a failed picture.
+            shared.take().unwrap_or_else(|| {
+                let planes = decoder.decode_yuv420(data)?;
+                Ok(SharedPicture::new(planes.into()))
+            })
+        }))
     }
 
     fn decode_yuv420_pair_into(

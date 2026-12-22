@@ -1738,25 +1738,31 @@ impl GraphicsPipelineClient {
         Ok(())
     }
 
-    /// Decodes an AVC420 picture into planes the surface can keep, and shows it there unconverted.
+    /// Decodes an AVC420 picture the surface can keep, and shows it there unconverted.
     fn decode_avc420_deferred(
         &mut self,
         surface_id: u16,
         dest_rect: &ExclusiveRectangle,
         stream: &Avc420BitmapStream<'_>,
     ) -> PduResult<()> {
-        let mut picture = self.take_shared_picture();
+        let mut planes = self.take_shared_picture();
         let Some(decoder) = self.surface_h264_decoder(surface_id)? else {
             debug!("No H.264 decoder configured, skipping AVC420 frame");
             return Ok(());
         };
-        // INVARIANT: `take_shared_picture` returns a picture nothing else holds.
-        if let Some(planes) = Arc::get_mut(&mut picture) {
-            decoder
-                .decode_yuv420_into(stream.data, planes)
-                .map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
-        }
-        self.shared_pictures.push(Arc::clone(&picture));
+        let picture = match decoder.decode_shared(stream.data) {
+            Some(decoded) => decoded.map_err(|e| pdu_other_err!("H.264 decode", source: e))?,
+            None => {
+                // INVARIANT: `take_shared_picture` returns a picture nothing else holds.
+                if let Some(planes) = Arc::get_mut(&mut planes) {
+                    decoder
+                        .decode_yuv420_into(stream.data, planes)
+                        .map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
+                }
+                SharedPicture::new(Arc::clone(&planes))
+            }
+        };
+        self.shared_pictures.push(planes);
 
         let bounds = self.surfaces.get(&surface_id).map(|s| (s.width, s.height));
         let bounds = bounds.unwrap_or((dest_rect.right, dest_rect.bottom));
@@ -1766,19 +1772,15 @@ impl GraphicsPipelineClient {
             right: rect.right.min(bounds.0),
             bottom: rect.bottom.min(bounds.1),
         });
-        let covered = u32::from(dest_rect.right - dest_rect.left) <= u32::from(picture.width())
-            && u32::from(dest_rect.bottom - dest_rect.top) <= u32::from(picture.height());
-        let layer = PictureLayer::new(SharedPicture::new(Arc::clone(&picture)), (0, 0), visible);
+        let covered = dest_rect.right - dest_rect.left <= picture.width()
+            && dest_rect.bottom - dest_rect.top <= picture.height();
+        let layer = PictureLayer::new(picture.clone(), (0, 0), visible);
         if covered && self.compositor.show_picture(surface_id, layer).is_ok() {
             return Ok(());
         }
         // The surface needs pixels, or the picture is too small for it, which painting reports.
-        let picture = self.shared_pictures.pop().map_or(picture, |shared| shared);
-        let frame = match Arc::try_unwrap(picture) {
-            Ok(planes) => planes,
-            Err(shared) => Yuv420Frame::clone(&shared),
-        };
-        self.paint_avc420(surface_id, dest_rect, &stream.rectangles, &frame.into())
+        let frame = picture.planes().clone().into();
+        self.paint_avc420(surface_id, dest_rect, &stream.rectangles, &frame)
     }
 
     /// A picture nothing shows any more, or a new one.

@@ -736,7 +736,7 @@ impl Compositor {
         if !self.surfaces.get(&surface_id).is_some_and(deferrable) {
             return Err(layer);
         }
-        let bytes = layer.picture().planes().allocated_bytes();
+        let bytes = layer.picture().allocated_bytes();
         // INVARIANT: a surface holds one picture, so the new one's charge replaces the old one's.
         self.settle_layers(surface_id);
         if !self.charge(bytes) {

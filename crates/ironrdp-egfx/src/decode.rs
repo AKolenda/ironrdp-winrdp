@@ -22,6 +22,8 @@ use core::fmt;
 
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 
+use crate::picture::SharedPicture;
+
 // ============================================================================
 // Decoded Frame
 // ============================================================================
@@ -236,6 +238,38 @@ impl Yuv420Frame {
         self.width = width;
         self.height = height;
         Ok(())
+    }
+
+    /// Replaces the picture with rows the caller writes, reusing the planes it already owns.
+    ///
+    /// `luma` gets each row's number and its `width` bytes, and `chroma` those of each row of U and V samples.
+    /// The bytes hold unspecified values before.
+    pub fn refill_rows(
+        &mut self,
+        width: u16,
+        height: u16,
+        mut luma: impl FnMut(usize, &mut [u8]),
+        mut chroma: impl FnMut(usize, &mut [u8], &mut [u8]),
+    ) {
+        let (columns, rows) = (usize::from(width), usize::from(height));
+        let (chroma_columns, chroma_rows) = (columns.div_ceil(2), rows.div_ceil(2));
+        self.y.resize(columns * rows, 0);
+        self.u.resize(chroma_columns * chroma_rows, 0);
+        self.v.resize(chroma_columns * chroma_rows, 0);
+        self.luma_stride = columns;
+        self.chroma_stride = chroma_columns;
+        self.width = width;
+        self.height = height;
+        if columns == 0 {
+            return;
+        }
+        for (row, out) in self.y.chunks_exact_mut(columns).enumerate() {
+            luma(row, out);
+        }
+        let planes = self.u.chunks_exact_mut(chroma_columns).zip(self.v.chunks_exact_mut(chroma_columns));
+        for (row, (u, v)) in planes.enumerate() {
+            chroma(row, u, v);
+        }
     }
 
     /// Picture width in pixels.
@@ -579,6 +613,18 @@ pub trait H264Decoder: Send {
         let first = self.decode_yuv420_into(first, first_out);
         let second = self.decode_yuv420_into(second, second_out);
         first.and(second)
+    }
+
+    /// Decodes like [`H264Decoder::decode_yuv420`] into a picture that can stay where it was decoded.
+    ///
+    /// The graphics pipeline asks for it when its host may show the picture without reading it
+    /// ([`GraphicsPipelineClient::with_deferred_pictures`]). Returns `None`, having done nothing with `data`, when the
+    /// decoder returns only planes, or has no memory left beside the pictures still in use.
+    ///
+    /// [`GraphicsPipelineClient::with_deferred_pictures`]: crate::client::GraphicsPipelineClient::with_deferred_pictures
+    fn decode_shared(&mut self, data: &[u8]) -> Option<DecoderResult<SharedPicture>> {
+        let _ = data;
+        None
     }
 
     /// Whether [`H264Decoder::decode_yuv420`] is implemented.

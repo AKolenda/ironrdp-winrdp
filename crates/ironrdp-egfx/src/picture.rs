@@ -9,11 +9,14 @@
 //!
 //! [`GraphicsPipelineClient::with_deferred_pictures`]: crate::client::GraphicsPipelineClient::with_deferred_pictures
 
-use std::sync::Arc;
+use core::any::Any;
+use core::fmt;
+use std::sync::{Arc, OnceLock};
 
 use ironrdp_pdu::geometry::ExclusiveRectangle;
+use tracing::warn;
 
-use crate::decode::Yuv420Frame;
+use crate::decode::{DecoderResult, Yuv420Frame};
 
 /// A smaller update is cheaper to convert than to keep a whole picture for.
 const MIN_DEFERRED_PIXELS: usize = 128 * 1024;
@@ -24,22 +27,119 @@ const MAX_LAYER_RECTANGLES: usize = 64;
 const BAND: u16 = 16;
 
 /// A decoded picture shared by the canvases that show it.
-#[derive(Debug, Clone)]
-pub struct SharedPicture(Arc<Yuv420Frame>);
+///
+/// Its planes are in memory, or still where the decoder left them, such as on the GPU. A host that can use those as
+/// they are gets them from [`Self::source`].
+#[derive(Clone)]
+pub struct SharedPicture(Shared);
+
+#[derive(Clone)]
+enum Shared {
+    Planes(Arc<Yuv420Frame>),
+    Source(Arc<Sourced>),
+}
+
+struct Sourced {
+    source: Box<dyn PictureSource>,
+    planes: OnceLock<Yuv420Frame>,
+}
+
+/// A decoded picture that stays where the decoder left it until something needs its planes.
+///
+/// The decoder must not reuse that memory before the source is dropped.
+pub trait PictureSource: Send + Sync {
+    fn width(&self) -> u16;
+
+    fn height(&self) -> u16;
+
+    /// Copies the planes into memory. Called at most once.
+    fn read(&self) -> DecoderResult<Yuv420Frame>;
+
+    /// The concrete source, for a host that knows how to use it.
+    fn as_any(&self) -> &dyn Any;
+}
 
 impl SharedPicture {
-    pub fn new(picture: Arc<Yuv420Frame>) -> Self {
-        Self(picture)
+    pub fn new(planes: Arc<Yuv420Frame>) -> Self {
+        Self(Shared::Planes(planes))
+    }
+
+    pub fn from_source(source: Box<dyn PictureSource>) -> Self {
+        Self(Shared::Source(Arc::new(Sourced {
+            source,
+            planes: OnceLock::new(),
+        })))
+    }
+
+    pub fn width(&self) -> u16 {
+        match &self.0 {
+            Shared::Planes(planes) => planes.width(),
+            Shared::Source(sourced) => sourced.source.width(),
+        }
+    }
+
+    pub fn height(&self) -> u16 {
+        match &self.0 {
+            Shared::Planes(planes) => planes.height(),
+            Shared::Source(sourced) => sourced.source.height(),
+        }
+    }
+
+    /// Where the decoder left the picture, unless its planes are in memory only.
+    pub fn source(&self) -> Option<&dyn PictureSource> {
+        match &self.0 {
+            Shared::Planes(_) => None,
+            Shared::Source(sourced) => Some(sourced.source.as_ref()),
+        }
     }
 
     /// The decoded planes, to be converted like [`Yuv420Frame::to_rgba`] does.
+    ///
+    /// The first call copies them from [`Self::source`] if there is one. A picture that cannot be read is black.
     pub fn planes(&self) -> &Yuv420Frame {
-        &self.0
+        match &self.0 {
+            Shared::Planes(planes) => planes,
+            Shared::Source(sourced) => sourced.planes.get_or_init(|| {
+                sourced.source.read().unwrap_or_else(|error| {
+                    warn!(%error, "Unable to read a decoded picture");
+                    let mut black = Yuv420Frame::default();
+                    black.refill_rows(
+                        sourced.source.width(),
+                        sourced.source.height(),
+                        |_, luma| luma.fill(0),
+                        |_, u, v| {
+                            u.fill(128);
+                            v.fill(128);
+                        },
+                    );
+                    black
+                })
+            }),
+        }
+    }
+
+    /// The bytes its planes take.
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        let (width, height) = (usize::from(self.width()), usize::from(self.height()));
+        width * height + 2 * width.div_ceil(2) * height.div_ceil(2)
     }
 
     /// Whether both are the same picture, rather than two that may look alike.
     pub fn is(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        match (&self.0, &other.0) {
+            (Shared::Planes(a), Shared::Planes(b)) => Arc::ptr_eq(a, b),
+            (Shared::Source(a), Shared::Source(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl fmt::Debug for SharedPicture {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedPicture")
+            .field("width", &self.width())
+            .field("height", &self.height())
+            .finish_non_exhaustive()
     }
 }
 
@@ -64,8 +164,8 @@ impl PictureLayer {
         let bounds = ExclusiveRectangle {
             left: origin.0,
             top: origin.1,
-            right: origin.0.saturating_add(picture.planes().width()),
-            bottom: origin.1.saturating_add(picture.planes().height()),
+            right: origin.0.saturating_add(picture.width()),
+            bottom: origin.1.saturating_add(picture.height()),
         };
         let mut shown: Vec<ExclusiveRectangle> = Vec::new();
         for rectangle in rectangles {

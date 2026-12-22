@@ -15,4 +15,4 @@ pub use ironrdp_egfx::decode::YuvMatrix;
 #[cfg(windows)]
 pub use media_foundation::MediaFoundationH264Decoder;
 #[cfg(all(target_os = "linux", feature = "vaapi"))]
-pub use vaapi::VaapiH264Decoder;
+pub use vaapi::{DmabufPicture, VaapiH264Decoder, VaapiPicture};
