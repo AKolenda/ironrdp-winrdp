@@ -556,6 +556,21 @@ pub trait H264Decoder: Send {
         Ok(())
     }
 
+    /// Decodes two consecutive pictures of the stream like [`H264Decoder::decode_yuv420_into`].
+    ///
+    /// The two views of an AVC444 update arrive together, so a decoder that overrides this can work on both at once.
+    /// Both pictures are part of the stream whatever happens to the first, so both must be decoded.
+    /// Fails when either picture does.
+    fn decode_yuv420_pair_into(
+        &mut self,
+        (first, first_out): (&[u8], &mut Yuv420Frame),
+        (second, second_out): (&[u8], &mut Yuv420Frame),
+    ) -> DecoderResult<()> {
+        let first = self.decode_yuv420_into(first, first_out);
+        let second = self.decode_yuv420_into(second, second_out);
+        first.and(second)
+    }
+
     /// Whether [`H264Decoder::decode_yuv420`] is implemented.
     ///
     /// The graphics pipeline only advertises AVC444 for decoders that return `true`, or `true`

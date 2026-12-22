@@ -426,11 +426,19 @@ impl Drop for Gpu {
     }
 }
 
+/// A picture the GPU has been given to decode, and the part of it to show.
+#[derive(Clone, Copy)]
+struct Decoded {
+    surface: u32,
+    crop_origin: (u16, u16),
+    shown: (u16, u16),
+}
+
 /// Decoded pictures and the decoding context for one picture size.
 struct Session {
     gpu: Arc<Gpu>,
     context: u32,
-    /// Every picture that can be a reference, and one to decode into.
+    /// Every picture that can be a reference, one to decode into, and one still to be read.
     surfaces: Vec<u32>,
     /// Where decoded pictures are copied for the CPU to read, when the driver cannot map them themselves.
     copy: Option<Image>,
@@ -451,8 +459,8 @@ impl Session {
         };
         let gpu = &session.gpu;
 
-        let count = u32::from(sps.max_references.max(1)) + 1;
-        let mut surfaces = vec![INVALID_ID; usize::from(sps.max_references.max(1)) + 1];
+        let count = u32::from(sps.max_references.max(1)) + 2;
+        let mut surfaces = vec![INVALID_ID; usize::from(sps.max_references.max(1)) + 2];
         // SAFETY: `surfaces` has room for `count` identifiers, and no attributes are passed.
         let status = unsafe {
             (gpu.va.create_surfaces)(
@@ -493,11 +501,12 @@ impl Session {
         self.size_in_mbs == (sps.width_in_mbs, sps.height_in_mbs) && self.max_references == sps.max_references
     }
 
-    /// A surface that no reference uses.
-    fn free_surface(&self, references: &References) -> DecoderResult<u32> {
+    /// A surface that no reference uses, and that is not `unread`.
+    fn free_surface(&self, references: &References, unread: Option<u32>) -> DecoderResult<u32> {
         self.surfaces
             .iter()
             .copied()
+            .filter(|&surface| Some(surface) != unread)
             .find(|&surface| references.pictures().iter().all(|r| r.surface != surface))
             .ok_or_else(|| DecoderError::msg("every H.264 surface is in use"))
     }
@@ -538,32 +547,20 @@ impl Session {
     /// Makes the decoded picture readable, and passes its planes to `read`.
     fn read<T>(
         &mut self,
-        surface: u32,
+        picture: Decoded,
         read: impl FnOnce(&nv12::Picture<'_>) -> DecoderResult<T>,
-        sps: &Sps,
     ) -> DecoderResult<T> {
         let gpu = Arc::clone(&self.gpu);
-        // SAFETY: The surface belongs to this display.
-        let status = unsafe { (gpu.va.sync_surface)(gpu.display, surface) };
-        gpu.check("vaSyncSurface", status)?;
-
-        // Mapping the surface itself saves the driver a copy, but not every driver has a layout to map.
+        if let Some(image) = self.derive(picture.surface) {
+            return read_derived(&image, picture, read);
+        }
         if self.copy.is_none() {
-            let mut image = Image::EMPTY;
-            // SAFETY: The surface belongs to this display, and the image is writable.
-            let status = unsafe { (gpu.va.derive_image)(gpu.display, surface, &mut image) };
-            if status == STATUS_SUCCESS {
-                let _image = DerivedImage {
-                    gpu: &gpu,
-                    id: image.id,
-                };
-                if image.format.fourcc == FOURCC_NV12 {
-                    return read_image(&gpu, &image, sps, read);
-                }
-            }
-            debug!(status, "The driver cannot map H.264 pictures, copying them instead");
+            debug!("The driver cannot map H.264 pictures, copying them instead");
             self.copy = Some(self.create_copy()?);
         }
+        // SAFETY: The surface belongs to this display.
+        let status = unsafe { (gpu.va.sync_surface)(gpu.display, picture.surface) };
+        gpu.check("vaSyncSurface", status)?;
         let image = self
             .copy
             .as_ref()
@@ -572,7 +569,7 @@ impl Session {
         let status = unsafe {
             (gpu.va.get_image)(
                 gpu.display,
-                surface,
+                picture.surface,
                 0,
                 0,
                 u32::from(self.size_in_mbs.0) * 16,
@@ -581,7 +578,25 @@ impl Session {
             )
         };
         gpu.check("vaGetImage", status)?;
-        read_image(&gpu, image, sps, read)
+        read_image(&gpu, image, picture, read)
+    }
+
+    /// The surface's own memory as an image, which saves the driver a copy.
+    ///
+    /// Returns `None` when the driver has no layout to map.
+    fn derive(&self, surface: u32) -> Option<DerivedImage<'_>> {
+        if self.copy.is_some() {
+            return None;
+        }
+        let gpu = &*self.gpu;
+        let mut image = Image::EMPTY;
+        // SAFETY: The surface belongs to this display, and the image is writable.
+        let status = unsafe { (gpu.va.derive_image)(gpu.display, surface, &mut image) };
+        if status != STATUS_SUCCESS {
+            return None;
+        }
+        let image = DerivedImage { gpu, surface, image };
+        (image.image.format.fourcc == FOURCC_NV12).then_some(image)
     }
 
     fn create_copy(&self) -> DecoderResult<Image> {
@@ -606,21 +621,35 @@ impl Session {
 /// A surface's own memory as an image, given back once it has been read.
 struct DerivedImage<'a> {
     gpu: &'a Gpu,
-    id: u32,
+    surface: u32,
+    image: Image,
 }
 
 impl Drop for DerivedImage<'_> {
     fn drop(&mut self) {
         // SAFETY: The image was derived on this display and is not mapped any more.
-        unsafe { (self.gpu.va.destroy_image)(self.gpu.display, self.id) };
+        unsafe { (self.gpu.va.destroy_image)(self.gpu.display, self.image.id) };
     }
+}
+
+/// Waits until the GPU has decoded the picture, and passes its planes to `read`.
+fn read_derived<T>(
+    derived: &DerivedImage<'_>,
+    picture: Decoded,
+    read: impl FnOnce(&nv12::Picture<'_>) -> DecoderResult<T>,
+) -> DecoderResult<T> {
+    let gpu = derived.gpu;
+    // SAFETY: The surface belongs to this display.
+    let status = unsafe { (gpu.va.sync_surface)(gpu.display, derived.surface) };
+    gpu.check("vaSyncSurface", status)?;
+    read_image(gpu, &derived.image, picture, read)
 }
 
 /// Maps `image` and passes the planes of the shown picture to `read`.
 fn read_image<T>(
     gpu: &Gpu,
     image: &Image,
-    sps: &Sps,
+    picture: Decoded,
     read: impl FnOnce(&nv12::Picture<'_>) -> DecoderResult<T>,
 ) -> DecoderResult<T> {
     let mut data = ptr::null_mut();
@@ -638,8 +667,8 @@ fn read_image<T>(
             bytes,
             (size(image.offsets[0]), size(image.pitches[0])),
             (size(image.offsets[1]), size(image.pitches[1])),
-            sps.crop_origin,
-            sps.shown,
+            picture.crop_origin,
+            picture.shown,
         )
         .ok_or_else(|| DecoderError::msg("the GPU's picture is smaller than its format"))
         .and_then(|picture| read(&picture))
@@ -743,6 +772,20 @@ impl VaapiH264Decoder {
         data: &[u8],
         read: impl FnOnce(&nv12::Picture<'_>) -> DecoderResult<T>,
     ) -> DecoderResult<T> {
+        let picture = self.submit_picture(data, None)?;
+        self.session()?.read(picture, read)
+    }
+
+    fn session(&mut self) -> DecoderResult<&mut Session> {
+        self.session
+            .as_mut()
+            .ok_or_else(|| DecoderError::msg("no H.264 decoding session"))
+    }
+
+    /// Gives the GPU the picture in `data` to decode, without waiting for it.
+    ///
+    /// `unread` is a picture submitted before that has yet to be read.
+    fn submit_picture(&mut self, data: &[u8], unread: Option<Decoded>) -> DecoderResult<Decoded> {
         let mut annex_b = core::mem::take(&mut self.annex_b);
         let stream = if is_avc_format(data) {
             avc_to_annex_b_into(data, &mut annex_b);
@@ -750,16 +793,12 @@ impl VaapiH264Decoder {
         } else {
             data
         };
-        let result = self.decode_stream(stream, read);
+        let result = self.submit_stream(stream, unread);
         self.annex_b = annex_b;
         result
     }
 
-    fn decode_stream<T>(
-        &mut self,
-        stream: &[u8],
-        read: impl FnOnce(&nv12::Picture<'_>) -> DecoderResult<T>,
-    ) -> DecoderResult<T> {
+    fn submit_stream(&mut self, stream: &[u8], unread: Option<Decoded>) -> DecoderResult<Decoded> {
         let mut slices = Vec::new();
         for unit in h264::nal_units(stream) {
             if let Unit::Slice(header) = self.parameter_sets.read(unit)? {
@@ -784,17 +823,20 @@ impl VaapiH264Decoder {
             if !first.key_frame {
                 return Err(DecoderError::msg("H.264 picture size changed without a key frame"));
             }
+            if unread.is_some() {
+                return Err(DecoderError::msg("H.264 views of one picture differ in size"));
+            }
             self.session = None;
             self.references.clear();
             self.session = Some(Session::new(Arc::clone(&self.gpu), sps)?);
         }
         let session = self
             .session
-            .as_mut()
+            .as_ref()
             .ok_or_else(|| DecoderError::msg("no H.264 decoding session"))?;
 
         let poc = self.references.begin(sps, first)?;
-        let surface = session.free_surface(&self.references)?;
+        let surface = session.free_surface(&self.references, unread.map(|picture| picture.surface))?;
         let picture = picture_parameters(sps, pps, first, &self.references, surface, poc);
         let (lists_4x4, lists_8x8) = pps.scaling_lists(sps);
         let scaling = ScalingMatrices {
@@ -814,9 +856,13 @@ impl VaapiH264Decoder {
             frame_num = first.frame_num,
             key_frame = first.key_frame,
             slices = slices.len(),
-            "Decoded an H.264 picture on the GPU"
+            "Submitted an H.264 picture to the GPU"
         );
-        session.read(surface, read, sps)
+        Ok(Decoded {
+            surface,
+            crop_origin: sps.crop_origin,
+            shown: sps.shown,
+        })
     }
 }
 
@@ -834,6 +880,19 @@ impl H264Decoder for VaapiH264Decoder {
 
     fn decode_yuv420_into(&mut self, data: &[u8], out: &mut Yuv420Frame) -> DecoderResult<()> {
         self.decode_with(data, |picture| picture.copy_into(out))
+    }
+
+    fn decode_yuv420_pair_into(
+        &mut self,
+        (first, first_out): (&[u8], &mut Yuv420Frame),
+        (second, second_out): (&[u8], &mut Yuv420Frame),
+    ) -> DecoderResult<()> {
+        let first = self.submit_picture(first, None);
+        let second = self.submit_picture(second, first.as_ref().ok().copied());
+        let (first, second) = (first?, second?);
+        let session = self.session()?;
+        session.read(first, |picture| picture.copy_into(first_out))?;
+        session.read(second, |picture| picture.copy_into(second_out))
     }
 
     fn supports_yuv420(&self) -> bool {

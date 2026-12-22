@@ -165,6 +165,14 @@ impl H264Decoder for BackgroundDecoder {
         self.ready()?.decode_yuv420_into(data, out)
     }
 
+    fn decode_yuv420_pair_into(
+        &mut self,
+        first: (&[u8], &mut Yuv420Frame),
+        second: (&[u8], &mut Yuv420Frame),
+    ) -> DecoderResult<()> {
+        self.ready()?.decode_yuv420_pair_into(first, second)
+    }
+
     fn supports_yuv420(&self) -> bool {
         matches!(&self.state, BackgroundState::Ready(decoder) if decoder.supports_yuv420())
     }
@@ -239,6 +247,14 @@ impl H264Decoder for FallbackDecoder {
 
     fn decode_yuv420_into(&mut self, data: &[u8], out: &mut Yuv420Frame) -> DecoderResult<()> {
         self.decode_with(|decoder| decoder.decode_yuv420_into(data, out))
+    }
+
+    fn decode_yuv420_pair_into(
+        &mut self,
+        (first, first_out): (&[u8], &mut Yuv420Frame),
+        (second, second_out): (&[u8], &mut Yuv420Frame),
+    ) -> DecoderResult<()> {
+        self.decode_with(|decoder| decoder.decode_yuv420_pair_into((first, first_out), (second, second_out)))
     }
 
     fn supports_yuv420(&self) -> bool {

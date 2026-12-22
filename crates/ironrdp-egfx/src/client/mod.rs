@@ -493,7 +493,7 @@ pub struct GraphicsPipelineClient {
     /// picture's planes. A decode overwrites the whole picture, so none of it is per surface.
     /// Index 0 is the AVC420 picture and the AVC444 main view, index 1 the AVC444 auxiliary view.
     yuv420_scratch: [Yuv420Frame; 2],
-    /// Pixels of the last AVC420 region painted, so the next one reuses the allocation.
+    /// Pixels of the last H.264 region painted, so the next one reuses the allocation.
     ///
     /// A fresh one for every full-screen picture spends longer in the kernel than converting it.
     rgba_scratch: Vec<u8>,
@@ -1940,22 +1940,22 @@ impl GraphicsPipelineClient {
         let [mut main_scratch, mut auxiliary_scratch] = core::mem::take(&mut self.yuv420_scratch);
         let decoded = self.surface_h264_decoder(surface_id).and_then(|decoder| {
             let decoder = decoder.ok_or_else(|| pdu_other_err!("no H.264 decoder for AVC444"))?;
-            // Both views go to the decoder whatever happens to the first, so it sees the whole stream.
-            let main = main
-                .map(|data| decoder.decode_yuv420_into(data, &mut main_scratch))
-                .transpose();
-            let auxiliary = auxiliary
-                .map(|data| decoder.decode_yuv420_into(data, &mut auxiliary_scratch))
-                .transpose();
-            main.and_then(|main| Ok((main, auxiliary?)))
-                .map_err(|e| pdu_other_err!("H.264 decode", source: e))
+            match (main, auxiliary) {
+                (Some(main), Some(auxiliary)) => {
+                    decoder.decode_yuv420_pair_into((main, &mut main_scratch), (auxiliary, &mut auxiliary_scratch))
+                }
+                (Some(main), None) => decoder.decode_yuv420_into(main, &mut main_scratch),
+                (None, Some(auxiliary)) => decoder.decode_yuv420_into(auxiliary, &mut auxiliary_scratch),
+                (None, None) => Ok(()),
+            }
+            .map_err(|e| pdu_other_err!("H.264 decode", source: e))
         });
-        let result = decoded.and_then(|(main, auxiliary)| {
+        let result = decoded.and_then(|()| {
             self.combine_avc444(
                 surface_id,
                 views,
-                main.map(|()| &main_scratch),
-                auxiliary.map(|()| &auxiliary_scratch),
+                main.map(|_| &main_scratch),
+                auxiliary.map(|_| &auxiliary_scratch),
             )
         });
         // Keep both pictures' planes for the next update.
@@ -2115,6 +2115,7 @@ impl GraphicsPipelineClient {
             frame.apply_auxiliary_view(layout, view, rectangles);
         }
         let mut painted = BTreeSet::new();
+        let mut scratch = core::mem::take(&mut self.rgba_scratch);
         for rect in main
             .into_iter()
             .chain(auxiliary)
@@ -2132,9 +2133,10 @@ impl GraphicsPipelineClient {
             if !fresh {
                 continue;
             }
+            frame.to_rgba_into(&clipped, &mut scratch);
             let update = BitmapUpdate {
                 surface_id,
-                data: frame.to_rgba(&clipped),
+                data: scratch,
                 codec_id,
                 width: clipped.right - clipped.left,
                 height: clipped.bottom - clipped.top,
@@ -2143,7 +2145,9 @@ impl GraphicsPipelineClient {
             self.compositor
                 .apply_bitmap(surface_id, &update.destination_rectangle, &update.data);
             self.handler.on_bitmap_updated(&update);
+            scratch = update.data;
         }
+        self.rgba_scratch = scratch;
         Ok(())
     }
 
