@@ -593,6 +593,11 @@ impl Session {
             .filter(|&surface| references.pictures().iter().all(|r| r.surface != surface))
     }
 
+    /// Surfaces that shared pictures use.
+    fn shared(&self) -> usize {
+        self.leases.iter().filter(|lease| 1 < Arc::strong_count(lease)).count()
+    }
+
     fn lease(&self, surface: u32) -> Option<Arc<()>> {
         let index = self.surfaces.iter().position(|&own| own == surface)?;
         self.leases.get(index).cloned()
@@ -1101,9 +1106,10 @@ impl H264Decoder for VaapiH264Decoder {
     }
 
     fn decode_shared(&mut self, data: &[u8]) -> Option<DecoderResult<SharedPicture>> {
-        // Keep enough surfaces for the next pictures when nothing gives these back.
+        // INVARIANT: at most `SHARED_SURFACES` are shared, so that every reference and the two views of an update always
+        // find a surface, even while a GPU that is behind with drawing gives none of the shared ones back.
         if let Some(session) = &self.session
-            && session.free_surfaces(&self.references, None).count() <= 2
+            && SHARED_SURFACES <= session.shared()
         {
             return None;
         }
