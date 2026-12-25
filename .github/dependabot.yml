@@ -8,7 +8,9 @@ updates:
       interval: "weekly"
     assignees:
       - "CBenoit"
-    open-pull-requests-limit: 3
+    # This fork takes its dependencies from upstream when it rebases. Security
+    # updates still open pull requests.
+    open-pull-requests-limit: 0
     groups:
       crypto:
         patterns:
