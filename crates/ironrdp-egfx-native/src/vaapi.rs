@@ -507,7 +507,7 @@ struct Session {
     context: u32,
     /// Every picture that can be a reference, one to decode into, one still to be read, and those shared.
     surfaces: Vec<u32>,
-    /// One for each surface, which a shared picture clones for as long as it uses the surface.
+    /// One for each surface, which a submitted or shared picture clones for as long as it uses the surface.
     leases: Vec<Arc<()>>,
     /// The surface after the one decoded into last, where the search for the next one starts.
     ///
@@ -579,8 +579,8 @@ impl Session {
         self.size_in_mbs == (sps.width_in_mbs, sps.height_in_mbs) && self.max_references == sps.max_references
     }
 
-    /// The surfaces that no reference and no shared picture uses, except `unread`, starting with the one unused longest.
-    fn free_surfaces(&self, references: &References, unread: Option<u32>) -> impl Iterator<Item = u32> {
+    /// The surfaces that no reference and no submitted or shared picture uses, starting with the one unused longest.
+    fn free_surfaces(&self, references: &References) -> impl Iterator<Item = u32> {
         let next = self.next.load(Ordering::Relaxed);
         let surfaces = self.surfaces.iter().zip(&self.leases);
         surfaces
@@ -589,18 +589,12 @@ impl Session {
             .chain(surfaces.take(next))
             .filter(|(_, lease)| Arc::strong_count(lease) == 1)
             .map(|(&surface, _)| surface)
-            .filter(move |&surface| Some(surface) != unread)
             .filter(|&surface| references.pictures().iter().all(|r| r.surface != surface))
     }
 
     /// Surfaces that shared pictures use.
     fn shared(&self) -> usize {
         self.leases.iter().filter(|lease| 1 < Arc::strong_count(lease)).count()
-    }
-
-    fn lease(&self, surface: u32) -> Option<Arc<()>> {
-        let index = self.surfaces.iter().position(|&own| own == surface)?;
-        self.leases.get(index).cloned()
     }
 
     /// Waits until the GPU has decoded the picture in `surface`.
@@ -640,6 +634,11 @@ impl Session {
         // The picture is ended whatever happened, or the next one could not begin.
         // SAFETY: The picture was begun above.
         let ended = unsafe { (gpu.va.end_picture)(gpu.display, self.context) };
+        if rendered != STATUS_SUCCESS && ended == STATUS_SUCCESS {
+            // The GPU may still be decoding what it was given.
+            // SAFETY: The surface belongs to this display.
+            unsafe { (gpu.va.sync_surface)(gpu.display, surface) };
+        }
         gpu.check("vaRenderPicture", rendered)?;
         gpu.check("vaEndPicture", ended)
     }
@@ -953,6 +952,49 @@ impl PictureSource for VaapiPicture {
     }
 }
 
+/// A picture submitted to the GPU, which may still be decoding it.
+///
+/// It keeps the session it is decoded in, which the next picture of the stream can replace.
+struct Submitted {
+    session: Arc<Session>,
+    decoded: Decoded,
+    lease: Arc<()>,
+    /// Whether the GPU is known to have finished, or waiting for it failed.
+    awaited: bool,
+}
+
+impl Submitted {
+    /// Waits for the picture and passes its planes to `read`.
+    fn read<T>(mut self, read: impl FnOnce(&nv12::Picture<'_>) -> DecoderResult<T>) -> DecoderResult<T> {
+        let result = self.session.read(self.decoded, read);
+        // A read can fail before it waits.
+        self.awaited = result.is_ok();
+        result
+    }
+
+    /// Waits for the picture and keeps it where it is.
+    fn share(mut self) -> DecoderResult<SharedPicture> {
+        self.awaited = true;
+        self.session.finish(self.decoded.surface)?;
+        Ok(SharedPicture::from_source(Box::new(VaapiPicture {
+            session: Arc::clone(&self.session),
+            decoded: self.decoded,
+            _lease: Arc::clone(&self.lease),
+        })))
+    }
+}
+
+impl Drop for Submitted {
+    /// Waits for a picture that was given up, as its surface is free to decode into after this.
+    fn drop(&mut self) {
+        if !self.awaited
+            && let Err(error) = self.session.finish(self.decoded.surface)
+        {
+            debug!(%error, "Unable to wait for an H.264 picture that was given up");
+        }
+    }
+}
+
 impl VaapiH264Decoder {
     /// Creates a decoder converting pictures with `matrix`.
     ///
@@ -973,14 +1015,7 @@ impl VaapiH264Decoder {
         data: &[u8],
         read: impl FnOnce(&nv12::Picture<'_>) -> DecoderResult<T>,
     ) -> DecoderResult<T> {
-        let picture = self.submit_picture(data, None)?;
-        self.session()?.read(picture, read)
-    }
-
-    fn session(&self) -> DecoderResult<&Arc<Session>> {
-        self.session
-            .as_ref()
-            .ok_or_else(|| DecoderError::msg("no H.264 decoding session"))
+        self.submit_picture(data)?.read(read)
     }
 
     /// Whether `count` more pictures can stay on the GPU.
@@ -993,24 +1028,16 @@ impl VaapiH264Decoder {
             .is_none_or(|session| session.shared() + count <= SHARED_SURFACES)
     }
 
-    /// Waits for a submitted picture and keeps it where it is.
-    fn share(&self, decoded: Decoded) -> DecoderResult<SharedPicture> {
-        let session = self.session()?;
-        session.finish(decoded.surface)?;
-        let lease = session
-            .lease(decoded.surface)
-            .ok_or_else(|| DecoderError::msg("no such H.264 surface"))?;
-        Ok(SharedPicture::from_source(Box::new(VaapiPicture {
-            session: Arc::clone(session),
-            decoded,
-            _lease: lease,
-        })))
+    /// Gives the GPU two pictures that follow each other, so that it can work on the second while the first is awaited.
+    fn submit_pair(&mut self, first: &[u8], second: &[u8]) -> DecoderResult<[Submitted; 2]> {
+        // Both are part of the stream even if one fails.
+        let first = self.submit_picture(first);
+        let second = self.submit_picture(second);
+        Ok([first?, second?])
     }
 
     /// Gives the GPU the picture in `data` to decode, without waiting for it.
-    ///
-    /// `unread` is a picture submitted before that has yet to be read.
-    fn submit_picture(&mut self, data: &[u8], unread: Option<Decoded>) -> DecoderResult<Decoded> {
+    fn submit_picture(&mut self, data: &[u8]) -> DecoderResult<Submitted> {
         let mut annex_b = core::mem::take(&mut self.annex_b);
         let stream = if is_avc_format(data) {
             avc_to_annex_b_into(data, &mut annex_b);
@@ -1018,12 +1045,12 @@ impl VaapiH264Decoder {
         } else {
             data
         };
-        let result = self.submit_stream(stream, unread);
+        let result = self.submit_stream(stream);
         self.annex_b = annex_b;
         result
     }
 
-    fn submit_stream(&mut self, stream: &[u8], unread: Option<Decoded>) -> DecoderResult<Decoded> {
+    fn submit_stream(&mut self, stream: &[u8]) -> DecoderResult<Submitted> {
         let mut slices = Vec::new();
         for unit in h264::nal_units(stream) {
             if let Unit::Slice(header) = self.parameter_sets.read(unit)? {
@@ -1048,9 +1075,6 @@ impl VaapiH264Decoder {
             if !first.key_frame {
                 return Err(DecoderError::msg("H.264 picture size changed without a key frame"));
             }
-            if unread.is_some() {
-                return Err(DecoderError::msg("H.264 views of one picture differ in size"));
-            }
             self.session = None;
             self.references.clear();
             self.session = Some(Arc::new(Session::new(Arc::clone(&self.gpu), sps)?));
@@ -1062,7 +1086,7 @@ impl VaapiH264Decoder {
 
         let poc = self.references.begin(sps, first)?;
         let surface = session
-            .free_surfaces(&self.references, unread.map(|picture| picture.surface))
+            .free_surfaces(&self.references)
             .next()
             .ok_or_else(|| DecoderError::msg("every H.264 surface is in use"))?;
         let index = session
@@ -1070,6 +1094,11 @@ impl VaapiH264Decoder {
             .iter()
             .position(|&own| own == surface)
             .unwrap_or_default();
+        let lease = session
+            .leases
+            .get(index)
+            .cloned()
+            .ok_or_else(|| DecoderError::msg("no such H.264 surface"))?;
         session.next.store(index + 1, Ordering::Relaxed);
         let picture = picture_parameters(sps, pps, first, &self.references, surface, poc);
         let (lists_4x4, lists_8x8) = pps.scaling_lists(sps);
@@ -1092,10 +1121,15 @@ impl VaapiH264Decoder {
             slices = slices.len(),
             "Submitted an H.264 picture to the GPU"
         );
-        Ok(Decoded {
-            surface,
-            crop_origin: sps.crop_origin,
-            shown: sps.shown,
+        Ok(Submitted {
+            session: Arc::clone(session),
+            decoded: Decoded {
+                surface,
+                crop_origin: sps.crop_origin,
+                shown: sps.shown,
+            },
+            lease,
+            awaited: false,
         })
     }
 }
@@ -1121,27 +1155,19 @@ impl H264Decoder for VaapiH264Decoder {
         (first, first_out): (&[u8], &mut Yuv420Frame),
         (second, second_out): (&[u8], &mut Yuv420Frame),
     ) -> DecoderResult<()> {
-        let first = self.submit_picture(first, None);
-        let second = self.submit_picture(second, first.as_ref().ok().copied());
-        let (first, second) = (first?, second?);
-        let session = self.session()?;
-        session.read(first, |picture| picture.copy_into(first_out))?;
-        session.read(second, |picture| picture.copy_into(second_out))
+        let [first, second] = self.submit_pair(first, second)?;
+        first.read(|picture| picture.copy_into(first_out))?;
+        second.read(|picture| picture.copy_into(second_out))
     }
 
     fn decode_shared(&mut self, data: &[u8]) -> Option<DecoderResult<SharedPicture>> {
-        self.can_share(1).then(|| {
-            let decoded = self.submit_picture(data, None)?;
-            self.share(decoded)
-        })
+        self.can_share(1).then(|| self.submit_picture(data)?.share())
     }
 
     fn decode_shared_pair(&mut self, first: &[u8], second: &[u8]) -> Option<DecoderResult<[SharedPicture; 2]>> {
         self.can_share(2).then(|| {
-            // The GPU can work on the second one while the first is awaited. Both are part of the stream even if one fails.
-            let first = self.submit_picture(first, None);
-            let second = self.submit_picture(second, first.as_ref().ok().copied());
-            Ok([self.share(first?)?, self.share(second?)?])
+            let [first, second] = self.submit_pair(first, second)?;
+            Ok([first.share()?, second.share()?])
         })
     }
 
