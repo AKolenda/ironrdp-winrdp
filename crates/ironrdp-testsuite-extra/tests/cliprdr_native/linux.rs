@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
 use ironrdp_cliprdr::backend::{ClipboardMessage, ClipboardMessageProxy};
-use ironrdp_cliprdr::pdu::{ClipboardFormat, ClipboardFormatId, FormatDataResponse};
+use ironrdp_cliprdr::pdu::{ClipboardFormat, ClipboardFormatId, ClipboardFormatName, FormatDataResponse};
 use ironrdp_cliprdr_format::bitmap;
 use ironrdp_cliprdr_native::linux::os::{OsClipboard, PNG, TEXT, Transfer};
 use ironrdp_cliprdr_native::linux::worker::{Command, PASTE_TIMEOUT, Worker};
@@ -234,6 +234,36 @@ fn a_timed_out_request_is_drained_before_another_can_start() {
     assert!(current.recv().unwrap().is_some());
 }
 
+// oracle: PASTE_TIMEOUT bounds a delayed paste even when no other clipboard event arrives.
+#[test]
+fn an_unanswered_paste_is_closed_on_time_without_further_events() {
+    use core::time::Duration;
+
+    let (worker, _, _) = worker();
+    let (commands, receiver) = mpsc::channel();
+    let thread = std::thread::spawn(move || worker.run(&receiver));
+    commands
+        .send(Command::RemoteCopy(vec![ClipboardFormat::new(
+            ClipboardFormatId::CF_UNICODETEXT,
+        )]))
+        .unwrap();
+    let (sender, response) = mpsc::channel();
+    let started = Instant::now();
+    commands
+        .send(Command::Paste(Transfer::new(TEXT.into(), 1, move |data| {
+            sender.send(data).unwrap();
+        })))
+        .unwrap();
+    assert_eq!(
+        response.recv_timeout(PASTE_TIMEOUT + Duration::from_secs(5)).unwrap(),
+        None
+    );
+    assert!(PASTE_TIMEOUT <= started.elapsed());
+
+    commands.send(Command::Shutdown).unwrap();
+    thread.join().unwrap();
+}
+
 #[test]
 fn replaced_remote_selection_discards_the_old_response() {
     let (mut worker, os, recorder) = worker();
@@ -306,6 +336,168 @@ fn pending_os_pastes_are_bounded() {
     for waiter in waiters {
         assert_eq!(waiter.recv().unwrap(), Some(b"bounded".to_vec()));
     }
+}
+
+/// The identifier the peer registered its `PNG` format under.
+const REMOTE_PNG: ClipboardFormatId = ClipboardFormatId(0xC123);
+
+fn remote_png(worker: &mut TestWorker, bitmaps: &[ClipboardFormatId]) {
+    let png = ClipboardFormat::new(REMOTE_PNG).with_name(ClipboardFormatName::new_static("PNG"));
+    let bitmaps = bitmaps.iter().copied().map(ClipboardFormat::new);
+    worker.handle(Command::RemoteCopy(bitmaps.chain([png]).collect()));
+}
+
+fn requested(recorder: &Recorder) -> Vec<ClipboardFormatId> {
+    let messages = recorder.take();
+    let formats: Vec<_> = messages
+        .iter()
+        .filter_map(|message| match message {
+            ClipboardMessage::SendInitiatePaste(format) => Some(*format),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(formats.len(), messages.len(), "not only paste requests: {messages:?}");
+    formats
+}
+
+#[test]
+fn a_remote_png_reaches_the_application_unchanged() {
+    let (mut worker, os, recorder) = worker();
+    remote_png(&mut worker, &[ClipboardFormatId::CF_DIB, ClipboardFormatId::CF_DIBV5]);
+    assert_eq!(os.lock().unwrap().offers[0].0, [PNG]);
+    let response = paste(&mut worker, &os, PNG);
+    assert_eq!(requested(&recorder), [REMOTE_PNG]);
+    worker.handle(Command::RemoteData(Some(png())));
+    assert_eq!(response.recv().unwrap(), Some(png()));
+
+    // A peer may have nothing but the PNG.
+    remote_png(&mut worker, &[]);
+    assert_eq!(os.lock().unwrap().offers[1].0, [PNG]);
+}
+
+#[test]
+fn an_unusable_remote_png_falls_back_to_the_bitmaps() {
+    let truncated = png()[..png().len() - 20].to_vec();
+    for unusable in [None, Some(b"not a picture".to_vec()), Some(truncated)] {
+        let (mut worker, os, recorder) = worker();
+        remote_png(&mut worker, &[ClipboardFormatId::CF_DIB, ClipboardFormatId::CF_DIBV5]);
+        let response = paste(&mut worker, &os, PNG);
+        worker.handle(Command::RemoteData(unusable));
+        assert_eq!(requested(&recorder), [REMOTE_PNG, ClipboardFormatId::CF_DIBV5]);
+        worker.handle(Command::RemoteData(None));
+        assert_eq!(requested(&recorder), [ClipboardFormatId::CF_DIB]);
+        let dib = bitmap::png_to_cf_dib(&png()).unwrap();
+        worker.handle(Command::RemoteData(Some(dib.clone())));
+        let pasted = response.recv().unwrap().unwrap();
+        assert_eq!(bitmap::png_to_cf_dib(&pasted).unwrap(), dib);
+    }
+
+    // With no bitmap to fall back to, the paste fails instead of delivering a broken picture.
+    let (mut worker, os, recorder) = worker();
+    remote_png(&mut worker, &[]);
+    let response = paste(&mut worker, &os, PNG);
+    worker.handle(Command::RemoteData(Some(b"not a picture".to_vec())));
+    assert_eq!(response.recv().unwrap(), None);
+    assert_eq!(requested(&recorder), [REMOTE_PNG]);
+}
+
+#[test]
+fn a_local_picture_is_offered_as_png_and_as_bitmaps() {
+    let (mut worker, os, recorder) = worker();
+    os.lock().unwrap().data.insert(PNG.into(), png());
+    worker.handle(Command::AdvertiseLocal);
+    let messages = recorder.take();
+    let [ClipboardMessage::SendInitiateCopy(formats)] = messages.as_slice() else {
+        panic!("expected a format list, got {messages:?}");
+    };
+    // [MS-RDPECLIP] 1.3.1.2: registered formats are matched by name, and the standard ones by identifier.
+    let offered = |id| {
+        formats
+            .iter()
+            .any(|format| format.id() == id && format.name().is_none())
+    };
+    assert!(offered(ClipboardFormatId::CF_DIB) && offered(ClipboardFormatId::CF_DIBV5));
+    let named = formats
+        .iter()
+        .find(|format| format.name().is_some_and(|name| name.value() == "PNG"))
+        .expect("a PNG format");
+    assert!((0xC000..=0xFFFF).contains(&named.id().value()));
+    worker.handle(Command::RenderLocal(named.id()));
+    assert!(
+        matches!(recorder.take().as_slice(), [ClipboardMessage::SendFormatData(response)] if response.data() == png())
+    );
+}
+
+#[test]
+fn a_reply_after_the_timeout_serves_the_next_paste() {
+    let (mut worker, os, recorder) = worker();
+    remote(&mut worker, &[ClipboardFormatId::CF_UNICODETEXT]);
+    let first = paste(&mut worker, &os, TEXT);
+    worker.expire(Instant::now() + PASTE_TIMEOUT);
+    assert_eq!(first.recv().unwrap(), None);
+    text_response(&mut worker, "slow");
+    assert_eq!(paste(&mut worker, &os, TEXT).recv().unwrap(), Some(b"slow".to_vec()));
+    assert_eq!(requested(&recorder), [ClipboardFormatId::CF_UNICODETEXT]);
+
+    // It belongs to that copy only.
+    remote(&mut worker, &[ClipboardFormatId::CF_UNICODETEXT]);
+    let next = paste(&mut worker, &os, TEXT);
+    assert_eq!(requested(&recorder), [ClipboardFormatId::CF_UNICODETEXT]);
+    text_response(&mut worker, "new copy");
+    assert_eq!(next.recv().unwrap(), Some(b"new copy".to_vec()));
+}
+
+#[test]
+fn pasting_again_waits_for_the_reply_under_way() {
+    let (mut worker, os, recorder) = worker();
+    remote(&mut worker, &[ClipboardFormatId::CF_UNICODETEXT]);
+    let first = paste(&mut worker, &os, TEXT);
+    let start = Instant::now();
+    std::thread::sleep(core::time::Duration::from_millis(20));
+    let second = paste(&mut worker, &os, TEXT);
+    // Each paste has the full timeout, whenever the request was made.
+    worker.expire(start + PASTE_TIMEOUT);
+    assert_eq!(first.recv().unwrap(), None);
+    let third = paste(&mut worker, &os, TEXT);
+    text_response(&mut worker, "slow");
+    assert_eq!(second.recv().unwrap(), Some(b"slow".to_vec()));
+    assert_eq!(third.recv().unwrap(), Some(b"slow".to_vec()));
+    assert_eq!(requested(&recorder), [ClipboardFormatId::CF_UNICODETEXT]);
+}
+
+// oracle: mutant that only wakes up for the deadline of the request, which the first paste made
+#[test]
+fn a_paste_that_joined_an_expired_request_is_closed_on_time() {
+    let (mut worker, os, _recorder) = worker();
+    remote(&mut worker, &[ClipboardFormatId::CF_UNICODETEXT]);
+    let first = paste(&mut worker, &os, TEXT);
+    worker.expire(Instant::now() + PASTE_TIMEOUT);
+    assert_eq!(first.recv().unwrap(), None);
+
+    let second = paste(&mut worker, &os, TEXT);
+    let (sender, receiver) = mpsc::channel();
+    let thread = std::thread::spawn(move || worker.run(&receiver));
+    let limit = PASTE_TIMEOUT + core::time::Duration::from_secs(5);
+    assert_eq!(second.recv_timeout(limit), Ok(None));
+    sender.send(Command::Shutdown).unwrap();
+    thread.join().unwrap();
+}
+
+#[test]
+fn a_late_reply_is_dropped_once_the_clipboard_changes() {
+    let (mut worker, os, recorder) = worker();
+    remote(&mut worker, &[ClipboardFormatId::CF_UNICODETEXT]);
+    let expired = paste(&mut worker, &os, TEXT);
+    worker.expire(Instant::now() + PASTE_TIMEOUT);
+    assert_eq!(expired.recv().unwrap(), None);
+    worker.handle(Command::LocalChanged);
+    text_response(&mut worker, "stale");
+    remote(&mut worker, &[ClipboardFormatId::CF_UNICODETEXT]);
+    recorder.take();
+    let current = paste(&mut worker, &os, TEXT);
+    assert_eq!(requested(&recorder), [ClipboardFormatId::CF_UNICODETEXT]);
+    text_response(&mut worker, "current");
+    assert_eq!(current.recv().unwrap(), Some(b"current".to_vec()));
 }
 
 #[test]
@@ -491,6 +683,124 @@ fn x11_clipboard_interoperates_with_xclip_in_both_directions() {
     let _ = writer.kill();
     let _ = writer.wait();
     assert_eq!(result.unwrap(), Some(data));
+}
+
+#[test]
+#[ignore = "requires a dedicated X11 display"]
+fn x11_idle_clipboard_sleeps() {
+    use core::time::Duration;
+
+    use ironrdp_cliprdr_native::linux::x11::X11Clipboard;
+
+    // How often the X11 clipboard threads of this process went to sleep.
+    fn sleeps() -> u64 {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter_map(|task| std::fs::read_to_string(task.unwrap().path().join("status")).ok())
+            .filter(|status| status.starts_with("Name:\tcliprdr-x11\n"))
+            .map(|status| {
+                let count = status
+                    .lines()
+                    .find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"));
+                count.unwrap().trim().parse::<u64>().unwrap()
+            })
+            .sum()
+    }
+
+    let (events, _receiver) = mpsc::channel();
+    let mut clipboard = X11Clipboard::open(events).unwrap();
+    clipboard.offer(&[TEXT.into()], 1).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let before = sleeps();
+    assert!(0 < before);
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(sleeps() - before < 10, "the idle clipboard keeps waking up");
+}
+
+fn next_paste(receiver: &mpsc::Receiver<Command>) -> Transfer {
+    loop {
+        if let Command::Paste(transfer) = receiver.recv_timeout(core::time::Duration::from_secs(5)).unwrap() {
+            return transfer;
+        }
+    }
+}
+
+fn xclip() -> std::process::Child {
+    std::process::Command::new("xclip")
+        .args(["-selection", "clipboard", "-out"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+fn signal(process: &std::process::Child, signal: &str) {
+    let status = std::process::Command::new("kill")
+        .args([signal, &process.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+#[ignore = "requires a dedicated X11 display and xclip"]
+fn x11_paste_works_after_an_application_closed_during_its_own() {
+    use ironrdp_cliprdr_native::linux::x11::X11Clipboard;
+
+    let (events, receiver) = mpsc::channel();
+    let mut clipboard = X11Clipboard::open(events).unwrap();
+    clipboard.offer(&[TEXT.into()], 1).unwrap();
+    let data = vec![b'x'; 300_000];
+
+    let mut closed = xclip();
+    let transfer = next_paste(&receiver);
+    signal(&closed, "-STOP");
+    transfer.finish(Some(data.clone()));
+    // The read is processed after the Complete above, so the transfer has started.
+    assert!(clipboard.read(TEXT).unwrap().is_none());
+    closed.kill().unwrap();
+    closed.wait().unwrap();
+
+    // The X11 server gives this application the window ID of the closed one.
+    let reader = xclip();
+    next_paste(&receiver).finish(Some(data.clone()));
+    assert_eq!(reader.wait_with_output().unwrap().stdout, data);
+}
+
+#[test]
+#[ignore = "requires a dedicated X11 display and xclip"]
+fn x11_applications_that_stop_reading_give_their_transfers_back() {
+    use core::time::Duration;
+
+    use ironrdp_cliprdr_native::linux::x11::X11Clipboard;
+
+    let (events, receiver) = mpsc::channel();
+    let mut clipboard = X11Clipboard::open(events).unwrap();
+    clipboard.offer(&[TEXT.into()], 1).unwrap();
+    let data = vec![b'x'; 300_000];
+
+    // The applications stop before the first piece, so every slot is left in the middle of a transfer.
+    let mut stopped = Vec::new();
+    for _ in 0..16 {
+        let reader = xclip();
+        let transfer = next_paste(&receiver);
+        signal(&reader, "-STOP");
+        transfer.finish(Some(data.clone()));
+        stopped.push(reader);
+    }
+    // The read is processed after the last Complete above.
+    assert!(clipboard.read(TEXT).unwrap().is_none());
+    assert!(!xclip().wait_with_output().unwrap().status.success());
+
+    std::thread::sleep(PASTE_TIMEOUT + Duration::from_millis(500));
+    let reader = xclip();
+    next_paste(&receiver).finish(Some(data.clone()));
+    assert_eq!(reader.wait_with_output().unwrap().stdout, data);
+
+    for mut reader in stopped {
+        let _ = reader.kill();
+        let _ = reader.wait();
+    }
 }
 
 #[test]

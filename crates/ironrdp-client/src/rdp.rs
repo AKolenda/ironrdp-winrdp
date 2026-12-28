@@ -97,6 +97,7 @@ use crate::config::{Config, RDCleanPathConfig, Transport};
 use crate::framebuffer::SharedFramebuffer;
 use crate::graphics_thread::{GraphicsThread, GraphicsUpdates};
 use crate::rail::{RailClient, RailControlEvent, RailEvent, RailInputEvent, RailSvcMessages};
+use crate::session_writer::SessionWriter;
 use crate::tcp::{DeadLink, connect_tcp};
 use ironrdp_rail::pdu::{ExecutePdu, ExecuteResultPdu};
 
@@ -3493,6 +3494,10 @@ struct NativeGraphics {
 }
 
 impl GraphicsPipelineHandler for NativeGraphics {
+    fn needs_bitmap_updates(&self) -> bool {
+        false
+    }
+
     fn capabilities(&self) -> Vec<ironrdp_egfx::pdu::CapabilitySet> {
         use ironrdp_egfx::pdu::{
             CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags,
@@ -4337,6 +4342,7 @@ fn build_connector(
 pub(crate) trait AsyncReadWrite: AsyncRead + AsyncWrite {}
 impl<T> AsyncReadWrite for T where T: AsyncRead + AsyncWrite {}
 pub(crate) type UpgradedFramed = ironrdp_tokio::TokioFramed<Box<dyn AsyncReadWrite + Unpin + Send + Sync>>;
+type ActiveWriter = SessionWriter<tokio::io::WriteHalf<Box<dyn AsyncReadWrite + Unpin + Send + Sync>>>;
 
 // mstsc's input handler reads this threshold from the `EventsAtOnce` property, whose default is 10.
 const INPUT_BATCH_EVENT_LIMIT: usize = 10;
@@ -6489,7 +6495,7 @@ fn drawing_orders_config(color_depth: Option<u32>) -> Option<ironrdp_session::Dr
 /// The normal close path waits for the server without a deadline; this path caps that wait at 500 ms.
 async fn notify_shutdown_before_reconnect(
     reader: &mut ironrdp_tokio::TokioFramed<tokio::io::ReadHalf<Box<dyn AsyncReadWrite + Unpin + Send + Sync>>>,
-    writer: &mut ironrdp_tokio::TokioFramed<tokio::io::WriteHalf<Box<dyn AsyncReadWrite + Unpin + Send + Sync>>>,
+    writer: &mut ActiveWriter,
     active_stage: &mut ActiveStage,
     image: &mut DecodedImage,
     close_receiver: &mut watch::Receiver<bool>,
@@ -6504,7 +6510,7 @@ async fn notify_shutdown_before_reconnect(
     };
     for output in outputs {
         if let ActiveStageOutput::ResponseFrame(frame) = output {
-            match send_shutdown_frame(writer, &frame, deadline, close_receiver, "shutdown request").await {
+            match send_shutdown_frame(writer, frame, deadline, close_receiver, "shutdown request").await {
                 None => return None,
                 Some(false) => return Some(()),
                 Some(true) => {}
@@ -6546,7 +6552,7 @@ async fn notify_shutdown_before_reconnect(
         }
         if terminating {
             for frame in response_frames {
-                match send_shutdown_frame(writer, &frame, deadline, close_receiver, "shutdown response").await {
+                match send_shutdown_frame(writer, frame, deadline, close_receiver, "shutdown response").await {
                     None => return None,
                     Some(false) => return Some(()),
                     Some(true) => {}
@@ -6558,17 +6564,14 @@ async fn notify_shutdown_before_reconnect(
 }
 
 async fn send_shutdown_frame(
-    writer: &mut ironrdp_tokio::TokioFramed<tokio::io::WriteHalf<Box<dyn AsyncReadWrite + Unpin + Send + Sync>>>,
-    frame: &[u8],
+    writer: &mut ActiveWriter,
+    frame: Vec<u8>,
     deadline: tokio::time::Instant,
     close_receiver: &mut watch::Receiver<bool>,
     description: &'static str,
 ) -> Option<bool> {
-    let write_result = cancelable_operation(
-        tokio::time::timeout_at(deadline, writer.write_all(frame)),
-        close_receiver,
-    )
-    .await?;
+    let write_result =
+        cancelable_operation(tokio::time::timeout_at(deadline, writer.send(frame)), close_receiver).await?;
 
     match write_result {
         Ok(Ok(())) => Some(true),
@@ -6585,7 +6588,7 @@ async fn send_shutdown_frame(
 
 async fn reconnect_after_resize_fallback(
     reader: &mut ironrdp_tokio::TokioFramed<tokio::io::ReadHalf<Box<dyn AsyncReadWrite + Unpin + Send + Sync>>>,
-    writer: &mut ironrdp_tokio::TokioFramed<tokio::io::WriteHalf<Box<dyn AsyncReadWrite + Unpin + Send + Sync>>>,
+    writer: &mut ActiveWriter,
     active_stage: &mut ActiveStage,
     image: &mut DecodedImage,
     close_receiver: &mut watch::Receiver<bool>,
@@ -6648,7 +6651,9 @@ async fn active_session(
     #[cfg(feature = "telemetry")] connection_started: Instant,
 ) -> SessionResult<RdpControlFlow> {
     let session_status = input_sender.session_status.as_ref();
-    let (mut reader, mut writer) = split_tokio_framed(framed);
+    let (mut reader, writer) = split_tokio_framed(framed);
+    // Standard RDP security can encrypt frames with a stream cipher.
+    let mut writer = SessionWriter::new(writer, !connection_result.selected_protocol.is_standard_rdp_security());
     let desktop_size = connection_result.desktop_size;
     let multitransport_soft_sync = connection_result.multitransport_soft_sync();
     let mut refresh_rect_support = connection_result.refresh_rect_support;
@@ -6841,11 +6846,17 @@ async fn active_session(
                 core::future::pending::<Option<RdpInputEvent>>().await
             }
         };
+        #[cfg(feature = "rdpdr")]
+        let rdpdr_defers =
+            crate::svc_transport::with_processor(&mut active_stage, |rdpdr: &mut ironrdp_rdpdr::Rdpdr| {
+                rdpdr.defers_messages()
+            })
+            .is_some_and(|(defers, _)| defers);
+        #[cfg(not(feature = "rdpdr"))]
+        let rdpdr_defers = false;
         let rdpdr_deferred = async {
             #[cfg(feature = "rdpdr")]
             rdpdr_deferred_interval.tick().await;
-            #[cfg(not(feature = "rdpdr"))]
-            core::future::pending::<()>().await;
         };
         let side_tunnel_event = async {
             #[cfg(feature = "nano-side")]
@@ -7103,6 +7114,15 @@ async fn active_session(
                         from_server = true;
                     }
                     iteration
+                }
+                sent = writer.send_bulk(), if writer.has_bulk() && !defer_read && !graceful_shutdown_sent => {
+                    if let Err(error) = sent {
+                        return Ok(RdpControlFlow::TransportFailure(ironrdp_session::custom_err!(
+                            "write virtual channel data",
+                            error
+                        )));
+                    }
+                    ActiveSessionIteration::outputs(Vec::new())
                 }
                 batch = audio_input, if !graceful_shutdown_sent => {
                     ActiveSessionIteration::dvc(batch)
@@ -7629,7 +7649,7 @@ async fn active_session(
                     #[cfg(not(feature = "nano-side"))]
                     match event {}
                 }
-                _ = rdpdr_deferred => {
+                _ = rdpdr_deferred, if rdpdr_defers => {
                     #[cfg(feature = "rdpdr")]
                     let outgoing = poll_deferred_rdpdr_output(&mut active_stage)?;
                     #[cfg(not(feature = "rdpdr"))]
@@ -7999,7 +8019,7 @@ async fn active_session(
                     return Ok(RdpControlFlow::ServerRedirection(redirection));
                 }
                 ActiveStageOutput::ResponseFrame(frame) => {
-                    let Some(result) = cancelable_operation(writer.write_all(&frame), close_receiver).await else {
+                    let Some(result) = cancelable_operation(writer.send(frame), close_receiver).await else {
                         return Ok(RdpControlFlow::TerminatedGracefully(
                             GracefulDisconnectReason::UserInitiated,
                         ));
@@ -8218,8 +8238,7 @@ async fn active_session(
                         let redraw_requested = !redraw_frames.is_empty();
 
                         for frame in redraw_frames {
-                            let Some(result) = cancelable_operation(writer.write_all(&frame), close_receiver).await
-                            else {
+                            let Some(result) = cancelable_operation(writer.send(frame), close_receiver).await else {
                                 return Ok(RdpControlFlow::TerminatedGracefully(
                                     GracefulDisconnectReason::UserInitiated,
                                 ));
@@ -8323,7 +8342,7 @@ async fn active_session(
                         };
                         if written.size().is_some() {
                             let Some(result) =
-                                cancelable_operation(writer.write_all(buf.filled()), close_receiver).await
+                                cancelable_operation(writer.send(buf.filled().to_vec()), close_receiver).await
                             else {
                                 return Ok(RdpControlFlow::TerminatedGracefully(
                                     GracefulDisconnectReason::UserInitiated,
@@ -8423,8 +8442,7 @@ async fn active_session(
                                     None => Vec::new(),
                                 };
                                 if !frame.is_empty() {
-                                    let Some(result) =
-                                        cancelable_operation(writer.write_all(&frame), close_receiver).await
+                                    let Some(result) = cancelable_operation(writer.send(frame), close_receiver).await
                                     else {
                                         return Ok(RdpControlFlow::TerminatedGracefully(
                                             GracefulDisconnectReason::UserInitiated,
@@ -8478,7 +8496,7 @@ async fn active_session(
                         && let Some(response) = outcome.response_pdu(request_id, multitransport_soft_sync)
                     {
                         let frame = active_stage.encode_multitransport_response(&response)?;
-                        let Some(result) = cancelable_operation(writer.write_all(&frame), close_receiver).await else {
+                        let Some(result) = cancelable_operation(writer.send(frame), close_receiver).await else {
                             return Ok(RdpControlFlow::TerminatedGracefully(
                                 GracefulDisconnectReason::UserInitiated,
                             ));
@@ -8767,8 +8785,7 @@ async fn active_session(
                         }
                     } else {
                         let response_frame = active_stage.encode_dvc_messages(messages)?;
-                        let Some(result) =
-                            cancelable_operation(writer.write_all(&response_frame), close_receiver).await
+                        let Some(result) = cancelable_operation(writer.send(response_frame), close_receiver).await
                         else {
                             return Ok(RdpControlFlow::TerminatedGracefully(
                                 GracefulDisconnectReason::UserInitiated,
@@ -10405,6 +10422,7 @@ mod tests {
                     assert_eq!(socket.tcp_keepalive_interval().unwrap(), Duration::from_secs(10));
                     assert_eq!(socket.tcp_keepalive_retries().unwrap(), 3);
                     assert_eq!(socket.tcp_user_timeout().unwrap(), Some(Duration::from_secs(60)));
+                    assert_eq!(socket.tcp_notsent_lowat().unwrap(), 32 * 1024);
                 }
             }
 

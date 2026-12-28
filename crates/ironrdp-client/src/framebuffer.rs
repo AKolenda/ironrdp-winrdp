@@ -248,9 +248,7 @@ impl Framebuffer {
         let mut changed = Damage::new();
         if self.stale || (width, height) != (self.width, self.height) {
             self.stale = false;
-            self.width = width;
-            self.height = height;
-            self.pixels.resize(usize::from(width) * usize::from(height), 0);
+            self.resize(width, height);
             self.layers.clear();
             // The previous dirty area may lie outside the new size, and all of the frame changes anyway.
             self.dirty.clear();
@@ -302,6 +300,20 @@ impl Framebuffer {
         needs_notification
     }
 
+    /// Makes room for another size. The pixels are for the caller to fill.
+    fn resize(&mut self, width: u16, height: u16) {
+        self.width = width;
+        self.height = height;
+        let len = usize::from(width) * usize::from(height);
+        // Keep the allocation while a window is dragged smaller, but not a 4K one for a small window.
+        // UNTESTED: that it is freed, which only shows in the memory use of the process.
+        if len < self.pixels.capacity() / 2 {
+            self.pixels.clear();
+            self.pixels.shrink_to(len);
+        }
+        self.pixels.resize(len, 0);
+    }
+
     /// Takes over the changed `regions` of the session's image, unless they were painted here directly.
     ///
     /// Returns whether the host needs a notification, as [`Self::update_regions`] does.
@@ -322,9 +334,8 @@ impl Framebuffer {
     pub(crate) fn paint(&mut self, size: (u16, u16), views: &[OutputView<'_>]) {
         self.unannounced |= self.dirty.is_empty();
         if self.stale || size != (self.width, self.height) {
-            (self.width, self.height) = size;
             self.pixels.clear();
-            self.pixels.resize(usize::from(size.0) * usize::from(size.1), 0);
+            self.resize(size.0, size.1);
             self.layers.clear();
             self.stale = false;
             self.dirty.clear();
