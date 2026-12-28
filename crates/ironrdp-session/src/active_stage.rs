@@ -1487,7 +1487,13 @@ pub fn composite_graphics_pipeline(
     }
     let mut region: Option<InclusiveRectangle> = None;
     let mut regions = Vec::new();
-    for view in gfx.drain_output_views() {
+    let views: Vec<_> = gfx.drain_output_views().collect();
+    // An H.264 update can arrive as many regions.
+    // Showing the first one converts what is left of the previous picture, so take out all of them before that.
+    for view in &views {
+        image.forget_pictures(&view.region);
+    }
+    for view in views {
         // Views come in paint order, so each goes to the image before the next.
         let (changed, applied) = match view.picture {
             Some(picture) => {

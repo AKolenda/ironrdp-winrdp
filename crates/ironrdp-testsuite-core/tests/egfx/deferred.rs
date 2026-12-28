@@ -1,5 +1,7 @@
 //! Pictures left unconverted must look exactly like converted ones, whatever happens to them afterwards.
 
+use core::any::Any;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use ironrdp_core::encode_vec;
@@ -13,6 +15,7 @@ use ironrdp_egfx::pdu::{
     SolidFillPdu, StartFramePdu, SurfaceToCachePdu, SurfaceToSurfacePdu, Timestamp, WireToSurface1Pdu,
     encode_avc420_bitmap_stream,
 };
+use ironrdp_egfx::picture::{PictureSource, SharedPicture};
 use ironrdp_graphics::image_processing::PixelFormat as ImageFormat;
 use ironrdp_graphics::pointer::DecodedPointer;
 use ironrdp_graphics::zgfx::wrap_uncompressed;
@@ -72,6 +75,17 @@ fn client(deferred: bool) -> GraphicsPipelineClient {
 fn send(client: &mut GraphicsPipelineClient, pdu: &GfxPdu) {
     let encoded = encode_vec(pdu).expect("encodes");
     client.process(0, &wrap_uncompressed(&encoded)).expect("accepted");
+}
+
+fn end_frame(client: &mut GraphicsPipelineClient, frame_id: u32) {
+    let timestamp = Timestamp {
+        milliseconds: 0,
+        seconds: 0,
+        minutes: 0,
+        hours: 0,
+    };
+    send(client, &GfxPdu::StartFrame(StartFramePdu { timestamp, frame_id }));
+    send(client, &GfxPdu::EndFrame(EndFramePdu { frame_id }));
 }
 
 fn picture(surface_id: u16, seed: u8, areas: &[ExclusiveRectangle]) -> GfxPdu {
@@ -304,16 +318,9 @@ impl Sessions {
 
     /// Completes the frame and returns whether both images and their damage match.
     fn frame(&mut self, frame_id: u32) -> bool {
-        self.send(&GfxPdu::StartFrame(StartFramePdu {
-            timestamp: Timestamp {
-                milliseconds: 0,
-                seconds: 0,
-                minutes: 0,
-                hours: 0,
-            },
-            frame_id,
-        }));
-        self.send(&GfxPdu::EndFrame(EndFramePdu { frame_id }));
+        for (client, _) in &mut self.0 {
+            end_frame(client, frame_id);
+        }
         let [deferred, converted] = &mut self.0;
         let deferred_change = composite_graphics_pipeline(&mut deferred.0, &mut deferred.1).expect("composites");
         let converted_change = composite_graphics_pipeline(&mut converted.0, &mut converted.1).expect("composites");
@@ -427,4 +434,76 @@ fn a_chroma_update_builds_on_what_an_uncovered_picture_left(#[case] codec: Codec
     let corner = area(0, 0, 64, 64);
     sessions.send(&avc444(1, codec, Encoding::CHROMA, 3, [&[], &[corner]]));
     assert!(sessions.frame(3));
+}
+
+/// Leaves pictures where the decoder has them, and counts those read back.
+struct SourceDecoder(Arc<AtomicUsize>);
+
+struct Source {
+    planes: Yuv420Frame,
+    reads: Arc<AtomicUsize>,
+}
+
+impl PictureSource for Source {
+    fn width(&self) -> u16 {
+        self.planes.width()
+    }
+
+    fn height(&self) -> u16 {
+        self.planes.height()
+    }
+
+    fn read(&self) -> DecoderResult<Yuv420Frame> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        Ok(self.planes.clone())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+impl H264Decoder for SourceDecoder {
+    fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
+        PatternDecoder.decode(data)
+    }
+
+    fn decode_shared(&mut self, data: &[u8]) -> Option<DecoderResult<SharedPicture>> {
+        Some(PatternDecoder.decode_yuv420(data).map(|planes| {
+            SharedPicture::from_source(Box::new(Source {
+                planes,
+                reads: Arc::clone(&self.0),
+            }))
+        }))
+    }
+
+    fn supports_yuv420(&self) -> bool {
+        true
+    }
+}
+
+// oracle: mutant showing the first area of an update converts what the previous picture showed in the others
+#[test]
+fn an_update_of_many_areas_leaves_the_picture_it_replaces_unread() {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let decoder = SourceDecoder(Arc::clone(&reads));
+    let mut gfx = GraphicsPipelineClient::new(Box::new(Handler), Some(Box::new(decoder))).with_deferred_pictures(true);
+    setup(&mut gfx);
+    let mut image = DecodedImage::new(ImageFormat::RgbA32, WIDTH, HEIGHT);
+    let (column, row) = (WIDTH / 4, HEIGHT / 4);
+    let areas: Vec<_> = (0..16)
+        .map(|at| (at % 4 * column, at / 4 * row))
+        .map(|(left, top)| area(left, top, left + column, top + row))
+        .collect();
+
+    for frame_id in 1..=3 {
+        let seed = u8::try_from(frame_id).expect("small");
+        send(&mut gfx, &picture(1, seed, &areas));
+        end_frame(&mut gfx, frame_id);
+        let composited = composite_graphics_pipeline(&mut gfx, &mut image).expect("composites");
+        assert_eq!(composited.regions.len(), areas.len());
+    }
+
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+    assert_eq!(image.pictures().iter().count(), 1);
 }
