@@ -399,6 +399,60 @@ fn a_local_picture_is_offered_as_png_and_as_bitmaps() {
 }
 
 #[test]
+fn a_reply_after_the_timeout_serves_the_next_paste() {
+    let (mut worker, os, recorder) = worker();
+    remote(&mut worker, &[ClipboardFormatId::CF_UNICODETEXT]);
+    let first = paste(&mut worker, &os, TEXT);
+    worker.expire(Instant::now() + PASTE_TIMEOUT);
+    assert_eq!(first.recv().unwrap(), None);
+    text_response(&mut worker, "slow");
+    assert_eq!(paste(&mut worker, &os, TEXT).recv().unwrap(), Some(b"slow".to_vec()));
+    assert_eq!(requested(&recorder), [ClipboardFormatId::CF_UNICODETEXT]);
+
+    // It belongs to that copy only.
+    remote(&mut worker, &[ClipboardFormatId::CF_UNICODETEXT]);
+    let next = paste(&mut worker, &os, TEXT);
+    assert_eq!(requested(&recorder), [ClipboardFormatId::CF_UNICODETEXT]);
+    text_response(&mut worker, "new copy");
+    assert_eq!(next.recv().unwrap(), Some(b"new copy".to_vec()));
+}
+
+#[test]
+fn pasting_again_waits_for_the_reply_under_way() {
+    let (mut worker, os, recorder) = worker();
+    remote(&mut worker, &[ClipboardFormatId::CF_UNICODETEXT]);
+    let first = paste(&mut worker, &os, TEXT);
+    let start = Instant::now();
+    std::thread::sleep(core::time::Duration::from_millis(20));
+    let second = paste(&mut worker, &os, TEXT);
+    // Each paste has the full timeout, whenever the request was made.
+    worker.expire(start + PASTE_TIMEOUT);
+    assert_eq!(first.recv().unwrap(), None);
+    let third = paste(&mut worker, &os, TEXT);
+    text_response(&mut worker, "slow");
+    assert_eq!(second.recv().unwrap(), Some(b"slow".to_vec()));
+    assert_eq!(third.recv().unwrap(), Some(b"slow".to_vec()));
+    assert_eq!(requested(&recorder), [ClipboardFormatId::CF_UNICODETEXT]);
+}
+
+#[test]
+fn a_late_reply_is_dropped_once_the_clipboard_changes() {
+    let (mut worker, os, recorder) = worker();
+    remote(&mut worker, &[ClipboardFormatId::CF_UNICODETEXT]);
+    let expired = paste(&mut worker, &os, TEXT);
+    worker.expire(Instant::now() + PASTE_TIMEOUT);
+    assert_eq!(expired.recv().unwrap(), None);
+    worker.handle(Command::LocalChanged);
+    text_response(&mut worker, "stale");
+    remote(&mut worker, &[ClipboardFormatId::CF_UNICODETEXT]);
+    recorder.take();
+    let current = paste(&mut worker, &os, TEXT);
+    assert_eq!(requested(&recorder), [ClipboardFormatId::CF_UNICODETEXT]);
+    text_response(&mut worker, "current");
+    assert_eq!(current.recv().unwrap(), Some(b"current".to_vec()));
+}
+
+#[test]
 fn image_dimensions_are_checked_by_the_shared_bitmap_converter() {
     let (mut worker, os, _) = worker();
     remote(&mut worker, &[ClipboardFormatId::CF_DIB]);
