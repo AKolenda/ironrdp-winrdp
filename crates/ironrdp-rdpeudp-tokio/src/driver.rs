@@ -77,7 +77,8 @@ const RECV_BUF_SIZE: usize = 9000;
 const RECV_BATCH: usize = 32;
 
 /// How many undelivered bytes may pile up in `SharedIo::read_buf` before the
-/// driver stops taking packets off the socket.
+/// driver stops taking packets off the socket, unless the connection's receive
+/// window is larger.
 ///
 /// Nothing else bounds it. The receive window limits how much the peer may
 /// have in flight, but the driver drains that window into `read_buf` on every
@@ -210,7 +211,7 @@ impl<S: DatagramIo> Driver<S> {
             // guards, so fairness between them is moot either way.
             tokio::select! {
                 // Branch 0: the consumer caught up, so go round again and read.
-                _ = ReadBufDrained::new(&self.shared), if !has_room => {
+                _ = ReadBufDrained::new(&self.shared, self.read_buf_limit()), if !has_room => {
                     trace!("Read buffer drained, resuming socket reads");
                 }
 
@@ -343,14 +344,19 @@ impl<S: DatagramIo> Driver<S> {
         Ok(())
     }
 
-    /// Whether `read_buf` is under its high-water mark.
+    /// How many bytes `read_buf` may hold before the driver stops reading the socket.
+    fn read_buf_limit(&self) -> usize {
+        self.conn.receive_window_bytes().max(READ_BUF_HIGH_WATER)
+    }
+
+    /// Whether `read_buf` is under its limit.
     ///
     /// A poisoned lock means the stream side is gone, in which case there is
     /// no reason to keep throttling; the loop will notice and exit.
     fn read_buf_has_room(&self) -> bool {
         self.shared
             .lock()
-            .map_or(true, |shared| shared.read_buf.len() < READ_BUF_HIGH_WATER)
+            .map_or(true, |shared| shared.read_buf.len() < self.read_buf_limit())
     }
 
     // A connected UDP socket can report an earlier ICMP error on the
@@ -377,6 +383,11 @@ impl<S: DatagramIo> Driver<S> {
 
     /// Send all pending transmits to the UDP socket.
     async fn drain_transmits(&mut self) -> Result<(), DriverError> {
+        if let Ok(shared) = self.shared.lock() {
+            self.conn
+                .set_receive_room(self.read_buf_limit().saturating_sub(shared.read_buf.len()));
+        }
+
         let now = self.clock.now();
         while let Some(transmit) = self.conn.poll_transmit(now) {
             // `RdpeudpConnection` never hands back a V1Datagram once
@@ -486,6 +497,7 @@ impl<S: DatagramIo> Drop for Driver<S> {
                 duplicates = stats.duplicates,
                 out_of_order = stats.out_of_order,
                 window_drops = stats.window_drops,
+                largest_receive_window = stats.largest_receive_window,
                 data_out = stats.data_out,
                 retransmits = stats.retransmits,
                 srtt_ms = stats.srtt_ms,
@@ -512,15 +524,17 @@ impl<S: DatagramIo> Drop for Driver<S> {
 /// the stream is shut down.
 ///
 /// Cancel-safe: only registers a waker, no side effects on drop.
-/// Resolves once `read_buf` has fallen back under its high-water mark.
+/// Resolves once `read_buf` has fallen back under `limit`.
 struct ReadBufDrained {
     shared: Arc<Mutex<SharedIo>>,
+    limit: usize,
 }
 
 impl ReadBufDrained {
-    fn new(shared: &Arc<Mutex<SharedIo>>) -> Self {
+    fn new(shared: &Arc<Mutex<SharedIo>>, limit: usize) -> Self {
         Self {
             shared: Arc::clone(shared),
+            limit,
         }
     }
 }
@@ -533,7 +547,7 @@ impl Future for ReadBufDrained {
             return Poll::Ready(());
         };
 
-        if shared.read_buf.len() < READ_BUF_HIGH_WATER || shared.closed {
+        if shared.read_buf.len() < self.limit || shared.closed {
             return Poll::Ready(());
         }
 
@@ -909,7 +923,7 @@ mod tests {
         // Park on the resume future, then let a reader take the bytes out.
         let waiter = tokio::spawn({
             let shared = Arc::clone(&shared);
-            async move { ReadBufDrained::new(&shared).await }
+            async move { ReadBufDrained::new(&shared, READ_BUF_HIGH_WATER).await }
         });
 
         tokio::task::yield_now().await;

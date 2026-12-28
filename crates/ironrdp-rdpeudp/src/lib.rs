@@ -12,6 +12,7 @@ pub mod time;
 
 pub(crate) mod congestion;
 pub(crate) mod loss;
+pub(crate) mod recv_flow;
 pub(crate) mod recv_window;
 pub(crate) mod reliability;
 pub(crate) mod rtt;
