@@ -555,29 +555,62 @@ fn x11_idle_clipboard_sleeps() {
     assert!(sleeps() - before < 10, "the idle clipboard keeps waking up");
 }
 
+fn next_paste(receiver: &mpsc::Receiver<Command>) -> Transfer {
+    loop {
+        if let Command::Paste(transfer) = receiver.recv_timeout(core::time::Duration::from_secs(5)).unwrap() {
+            return transfer;
+        }
+    }
+}
+
+fn xclip() -> std::process::Child {
+    std::process::Command::new("xclip")
+        .args(["-selection", "clipboard", "-out"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+fn signal(process: &std::process::Child, signal: &str) {
+    let status = std::process::Command::new("kill")
+        .args([signal, &process.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+#[ignore = "requires a dedicated X11 display and xclip"]
+fn x11_paste_works_after_an_application_closed_during_its_own() {
+    use ironrdp_cliprdr_native::linux::x11::X11Clipboard;
+
+    let (events, receiver) = mpsc::channel();
+    let mut clipboard = X11Clipboard::open(events).unwrap();
+    clipboard.offer(&[TEXT.into()], 1).unwrap();
+    let data = vec![b'x'; 300_000];
+
+    let mut closed = xclip();
+    let transfer = next_paste(&receiver);
+    signal(&closed, "-STOP");
+    transfer.finish(Some(data.clone()));
+    // The read is processed after the Complete above, so the transfer has started.
+    assert!(clipboard.read(TEXT).unwrap().is_none());
+    closed.kill().unwrap();
+    closed.wait().unwrap();
+
+    // The X11 server gives this application the window ID of the closed one.
+    let reader = xclip();
+    next_paste(&receiver).finish(Some(data.clone()));
+    assert_eq!(reader.wait_with_output().unwrap().stdout, data);
+}
+
 #[test]
 #[ignore = "requires a dedicated X11 display and xclip"]
 fn x11_applications_that_stop_reading_give_their_transfers_back() {
     use core::time::Duration;
-    use std::process::{Child, Command as ProcessCommand, Stdio};
 
     use ironrdp_cliprdr_native::linux::x11::X11Clipboard;
-
-    fn next_paste(receiver: &mpsc::Receiver<Command>) -> Transfer {
-        loop {
-            if let Command::Paste(transfer) = receiver.recv_timeout(Duration::from_secs(5)).unwrap() {
-                return transfer;
-            }
-        }
-    }
-    let xclip = || -> Child {
-        ProcessCommand::new("xclip")
-            .args(["-selection", "clipboard", "-out"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap()
-    };
 
     let (events, receiver) = mpsc::channel();
     let mut clipboard = X11Clipboard::open(events).unwrap();
@@ -589,11 +622,7 @@ fn x11_applications_that_stop_reading_give_their_transfers_back() {
     for _ in 0..16 {
         let reader = xclip();
         let transfer = next_paste(&receiver);
-        let status = ProcessCommand::new("kill")
-            .args(["-STOP", &reader.id().to_string()])
-            .status()
-            .unwrap();
-        assert!(status.success());
+        signal(&reader, "-STOP");
         transfer.finish(Some(data.clone()));
         stopped.push(reader);
     }
