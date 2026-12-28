@@ -3376,6 +3376,10 @@ struct NativeGraphics {
 }
 
 impl GraphicsPipelineHandler for NativeGraphics {
+    fn needs_bitmap_updates(&self) -> bool {
+        false
+    }
+
     fn capabilities(&self) -> Vec<ironrdp_egfx::pdu::CapabilitySet> {
         use ironrdp_egfx::pdu::{
             CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags,
