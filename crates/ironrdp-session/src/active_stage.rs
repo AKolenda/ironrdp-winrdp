@@ -1488,6 +1488,15 @@ pub fn composite_graphics_pipeline(
     let mut region: Option<InclusiveRectangle> = None;
     let mut regions = Vec::new();
     let views: Vec<_> = gfx.drain_output_views().collect();
+    if let Some(painted) = image.paint_directly(&views) {
+        drop(views);
+        return Ok(CompositedGraphics {
+            reset: output_reset.is_some(),
+            region: painted.iter().cloned().reduce(|a, b| a.union(&b)),
+            regions: painted,
+            window_updates: gfx.drain_window_updates(),
+        });
+    }
     // An H.264 update can arrive as many regions.
     // Showing the first one converts what is left of the previous picture, so take out all of them before that.
     for view in &views {
