@@ -76,6 +76,7 @@ pub mod rdp;
 pub mod rdsext;
 #[cfg(feature = "rdsredir")]
 pub mod rdsredir;
+mod session_writer;
 mod tcp;
 #[cfg(any(feature = "teams-webrtc", feature = "teams-webview", feature = "teams-slimcore"))]
 pub mod teams;
