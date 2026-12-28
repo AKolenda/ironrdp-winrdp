@@ -16,6 +16,12 @@ fn interactive_tcp(stream: TcpStream) -> TcpStream {
         warn!(%error, "Could not enable TCP_NODELAY for interactive input");
     }
     limit_silence(&SockRef::from(&stream), false);
+    // Bulk data waits in this process, where a key press can overtake it, instead of in the kernel's send buffer,
+    // where nothing can. This does not limit the data in flight.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Err(error) = SockRef::from(&stream).set_tcp_notsent_lowat(32 * 1024) {
+        warn!(%error, "Could not set TCP_NOTSENT_LOWAT");
+    }
     stream
 }
 
