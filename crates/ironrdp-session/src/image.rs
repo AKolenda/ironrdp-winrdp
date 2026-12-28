@@ -237,6 +237,11 @@ impl DecodedImage {
         self
     }
 
+    /// Whether the image was created with [`Self::with_direct_frame`].
+    pub fn has_direct_frame(&self) -> bool {
+        self.direct_frame.is_some()
+    }
+
     /// Whether the [`DirectFrame`] has everything there is to show, and [`Self::data`] nothing.
     pub fn painted_directly(&self) -> bool {
         self.direct_frame.is_some() && !self.in_use

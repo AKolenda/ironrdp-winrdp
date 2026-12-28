@@ -495,6 +495,10 @@ impl Compositor {
     }
 
     /// Apply the bitmap cache size the server confirmed (MS-RDPEGFX 3.3.1.4).
+    pub(crate) fn output_size(&self) -> (u16, u16) {
+        (self.output_width, self.output_height)
+    }
+
     pub(crate) fn set_small_bitmap_cache(&mut self, small: bool) {
         self.small_bitmap_cache = small;
     }

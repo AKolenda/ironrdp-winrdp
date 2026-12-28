@@ -437,12 +437,40 @@ impl ActiveStage {
         else {
             return Ok((None, Vec::new()));
         };
+        Ok(self.record_composited_graphics(image, composited))
+    }
+
+    /// Adds what [`composite_graphics_pipeline`] did to `image` for a pipeline kept elsewhere to `stage_outputs`, as
+    /// [`Self::process`] does for one on its dynamic channels.
+    ///
+    /// Damage regions add to those of the last processing call.
+    pub fn push_composited_graphics(
+        &mut self,
+        image: &DecodedImage,
+        composited: CompositedGraphics,
+        stage_outputs: &mut Vec<ActiveStageOutput>,
+    ) {
+        let (region, window_updates) = self.record_composited_graphics(image, composited);
+        if let Some(region) = region {
+            stage_outputs.push(ActiveStageOutput::GraphicsUpdate(region));
+        }
+        if !window_updates.is_empty() {
+            stage_outputs.push(ActiveStageOutput::WindowSurfaceUpdates(window_updates));
+        }
+        self.widen_to_full_refresh(image, stage_outputs);
+    }
+
+    fn record_composited_graphics(
+        &mut self,
+        image: &DecodedImage,
+        composited: CompositedGraphics,
+    ) -> (Option<InclusiveRectangle>, Vec<WindowUpdate>) {
         if composited.reset {
             self.graphics_output_needs_full_refresh = true;
             self.graphics_output_reset = Some((image.width(), image.height()));
         }
         self.damage_regions.extend(composited.regions);
-        Ok((composited.region, composited.window_updates))
+        (composited.region, composited.window_updates)
     }
 
     /// Takes the latest accepted graphics-output reset, even before its first frame arrives.
@@ -1475,8 +1503,9 @@ pub struct CompositedGraphics {
 ///   (bitmaps, the pointer) write to it too;
 /// - paints each of `window_updates` into the window it names, as
 ///   [`ActiveStage`] returns them in [`ActiveStageOutput::WindowSurfaceUpdates`];
-/// - tracks the regions itself: they don't reach
-///   [`ActiveStage::take_damage_regions`].
+/// - tracks the regions itself, or passes the result to
+///   [`ActiveStage::push_composited_graphics`]: they don't reach
+///   [`ActiveStage::take_damage_regions`] otherwise.
 pub fn composite_graphics_pipeline(
     gfx: &mut GraphicsPipelineClient,
     image: &mut DecodedImage,
