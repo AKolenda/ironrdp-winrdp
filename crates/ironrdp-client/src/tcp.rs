@@ -5,7 +5,7 @@ use std::io;
 
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
-use socket2::{SockRef, TcpKeepalive};
+use socket2::{SockRef, Socket, TcpKeepalive};
 use tokio::net::TcpStream;
 use tracing::warn;
 
@@ -15,15 +15,26 @@ fn interactive_tcp(stream: TcpStream) -> TcpStream {
     if let Err(error) = stream.set_nodelay(true) {
         warn!(%error, "Could not enable TCP_NODELAY for interactive input");
     }
-    let socket = SockRef::from(&stream);
-    let probes = TcpKeepalive::new().with_time(Duration::from_secs(30));
+    limit_silence(&SockRef::from(&stream), false);
+    stream
+}
+
+/// Sets how soon the operating system probes a silent connection and gives it up: after 60 seconds, or after 25 when
+/// `impatient`.
+fn limit_silence(socket: &Socket, impatient: bool) {
+    let probes = TcpKeepalive::new().with_time(Duration::from_secs(if impatient { 5 } else { 30 }));
     #[cfg(any(
         target_os = "linux",
         target_os = "macos",
         target_os = "windows",
         target_os = "android"
     ))]
-    let probes = probes.with_interval(Duration::from_secs(10)).with_retries(3);
+    let probes = {
+        let (interval, retries) = if impatient { (2, 10) } else { (10, 3) };
+        probes
+            .with_interval(Duration::from_secs(interval))
+            .with_retries(retries)
+    };
     if let Err(error) = socket.set_tcp_keepalive(&probes) {
         warn!(%error, "Could not configure TCP keepalive");
     }
@@ -31,10 +42,44 @@ fn interactive_tcp(stream: TcpStream) -> TcpStream {
     // unacknowledged. Give a temporary outage time to recover, then let the
     // session's existing transport-failure policy take over.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    if let Err(error) = socket.set_tcp_user_timeout(Some(Duration::from_secs(60))) {
+    if let Err(error) = socket.set_tcp_user_timeout(Some(Duration::from_secs(if impatient { 25 } else { 60 }))) {
         warn!(%error, "Could not set TCP_USER_TIMEOUT");
     }
-    stream
+}
+
+/// How long nothing may arrive from the server before [`DeadLink`] shortens the wait for an answer.
+const SILENCE: Duration = Duration::from_secs(10);
+
+/// Gives a silent connection up sooner while its session could be resumed on a new one.
+///
+/// A connection that still delivers data keeps the limits of [`interactive_tcp`], however many packets it loses: the
+/// operating system counts the time since its oldest retransmission, which a lossy link can exceed while it works.
+pub(crate) struct DeadLink {
+    /// A second handle to the socket, because the stream itself is type-erased by the time the session runs.
+    socket: Socket,
+    impatient: bool,
+}
+
+impl DeadLink {
+    pub(crate) fn watch(stream: &TcpStream) -> Option<Self> {
+        let socket = SockRef::from(stream)
+            .try_clone()
+            .inspect_err(|error| warn!(%error, "Could not watch the connection for silence"))
+            .ok()?;
+        Some(Self {
+            socket,
+            impatient: false,
+        })
+    }
+
+    /// Applies the limits for a connection that has delivered nothing for `silence`.
+    pub(crate) fn update(&mut self, resumable: bool, silence: Duration) {
+        let impatient = resumable && SILENCE <= silence;
+        if self.impatient != impatient {
+            self.impatient = impatient;
+            limit_silence(&self.socket, impatient);
+        }
+    }
 }
 
 /// How long an attempt runs alone before the next address is tried as well ([RFC 8305], "Connection Attempts").
@@ -48,7 +93,11 @@ const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 const MAX_ATTEMPTS: usize = 8;
 
 pub(crate) async fn connect_tcp(dest: &str, attempt_timeout: Option<Duration>) -> io::Result<TcpStream> {
-    let addresses = alternate_families(tokio::net::lookup_host(dest).await?);
+    // The operating system reports a resolver that cannot be reached without a portable error kind.
+    let resolved = tokio::net::lookup_host(dest)
+        .await
+        .map_err(|error| io::Error::new(io::ErrorKind::HostUnreachable, error))?;
+    let addresses = alternate_families(resolved);
     if addresses.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -220,5 +269,26 @@ mod tests {
         assert_eq!(first_connected(attempts.into_iter()).await.unwrap(), 2);
         let (mut peer, _) = listener.accept().await.unwrap();
         assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
+    }
+
+    // oracle: mutant that shortens the limits of a session that cannot be resumed, or of a link that still delivers data
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn only_a_silent_connection_of_a_resumable_session_is_given_up_early() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let stream = connect_tcp(&address, None).await.unwrap();
+        let limit = || SockRef::from(&stream).tcp_user_timeout().unwrap().unwrap();
+        let patient = limit();
+        let mut link = DeadLink::watch(&stream).unwrap();
+
+        link.update(false, Duration::from_secs(30));
+        assert_eq!(limit(), patient, "without a cookie");
+        link.update(true, Duration::from_secs(1));
+        assert_eq!(limit(), patient, "while data arrives");
+        link.update(true, Duration::from_secs(15));
+        assert!(limit() < patient, "in silence");
+        link.update(true, Duration::ZERO);
+        assert_eq!(limit(), patient, "once data arrives again");
     }
 }
