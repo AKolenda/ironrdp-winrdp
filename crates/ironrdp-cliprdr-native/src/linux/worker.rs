@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use ironrdp_cliprdr::backend::{ClipboardMessage, ClipboardMessageProxy};
 use ironrdp_cliprdr::loop_detector::{ClipboardSource, LoopDetector};
-use ironrdp_cliprdr::pdu::{ClipboardFormat, ClipboardFormatId, FormatDataResponse};
+use ironrdp_cliprdr::pdu::{ClipboardFormat, ClipboardFormatId, ClipboardFormatName, FormatDataResponse};
 use ironrdp_cliprdr_format::bitmap;
 use ironrdp_core::IntoOwned as _;
 use tracing::{debug, warn};
@@ -18,6 +18,13 @@ use crate::data_control::find_mime_match;
 pub const PASTE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_TRANSFER_BYTES: usize = 100 * 1024 * 1024;
 const MAX_WAITERS: usize = 16;
+
+/// The registered clipboard format Windows applications use for PNG files.
+///
+/// It carries the same bytes as `image/png`, which are far fewer than those of a bitmap.
+const PNG_FORMAT_NAME: ClipboardFormatName = ClipboardFormatName::new_static("PNG");
+/// The identifier announced for [`PNG_FORMAT_NAME`]. The peer maps it by name, so any registered format's would do.
+const LOCAL_PNG: ClipboardFormatId = ClipboardFormatId(0xC0A7);
 
 // CF_UNICODETEXT is NUL-terminated UTF-16LE with CRLF line endings. Keep
 // malformed code units local to the affected character, and preserve any
@@ -62,6 +69,17 @@ fn decode_text(data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(text.into_bytes())
 }
 
+/// The best format to request a picture in: the smallest one, then the ones that keep transparency.
+fn image_format(formats: &[ClipboardFormat]) -> Option<ClipboardFormatId> {
+    let find = |id| formats.iter().map(ClipboardFormat::id).find(|format| *format == id);
+    formats
+        .iter()
+        .find(|format| format.name() == Some(&PNG_FORMAT_NAME))
+        .map(ClipboardFormat::id)
+        .or_else(|| find(ClipboardFormatId::CF_DIBV5))
+        .or_else(|| find(ClipboardFormatId::CF_DIB))
+}
+
 #[derive(Debug)]
 pub enum Command {
     AdvertiseLocal,
@@ -79,10 +97,10 @@ struct Pending {
     generation: u64,
     deadline: Instant,
     expired: bool,
-    waiters: Vec<Transfer>,
+    waiters: Vec<Waiter>,
 }
 
-struct Queued {
+struct Waiter {
     deadline: Instant,
     transfer: Transfer,
 }
@@ -95,7 +113,7 @@ pub struct Worker<O, P> {
     owns_remote: bool,
     generation: u64,
     pending: Option<Pending>,
-    queue: VecDeque<Queued>,
+    queue: VecDeque<Waiter>,
     cache: HashMap<ClipboardFormatId, Vec<u8>>,
     loops: LoopDetector,
 }
@@ -151,10 +169,7 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
                 if formats.iter().any(|f| f.id() == ClipboardFormatId::CF_UNICODETEXT) {
                     mimes.extend([TEXT.to_owned(), "text/plain".to_owned()]);
                 }
-                if formats
-                    .iter()
-                    .any(|f| matches!(f.id(), ClipboardFormatId::CF_DIB | ClipboardFormatId::CF_DIBV5))
-                {
+                if image_format(&formats).is_some() {
                     mimes.push(PNG.to_owned());
                 }
                 if mimes.is_empty() && !self.owns_remote {
@@ -220,6 +235,7 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
         }
         if find_mime_match(PNG, &local_mimes).is_some() {
             formats.extend([
+                ClipboardFormat::new(LOCAL_PNG).with_name(PNG_FORMAT_NAME),
                 ClipboardFormat::new(ClipboardFormatId::CF_DIB),
                 ClipboardFormat::new(ClipboardFormatId::CF_DIBV5),
             ]);
@@ -232,45 +248,49 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
         if !self.owns_remote || transfer.generation() != self.generation {
             return;
         }
-        let has = |id| self.remote.iter().any(|f| f.id() == id);
-        let format =
-            if transfer.mime_type().split(';').next() == Some("text/plain") && has(ClipboardFormatId::CF_UNICODETEXT) {
-                ClipboardFormatId::CF_UNICODETEXT
-            } else if transfer.mime_type() == PNG && has(ClipboardFormatId::CF_DIBV5) {
-                ClipboardFormatId::CF_DIBV5
-            } else if transfer.mime_type() == PNG && has(ClipboardFormatId::CF_DIB) {
-                ClipboardFormatId::CF_DIB
-            } else {
-                return;
-            };
+        let format = match transfer.mime_type() {
+            PNG => image_format(&self.remote),
+            mime if mime.split(';').next() == Some("text/plain") => self
+                .remote
+                .iter()
+                .map(ClipboardFormat::id)
+                .find(|id| *id == ClipboardFormatId::CF_UNICODETEXT),
+            _ => None,
+        };
+        let Some(format) = format else {
+            return;
+        };
         if let Some(data) = self.cache.get(&format) {
             transfer.finish(Some(data.clone()));
             return;
         }
-        if let Some(pending) = &mut self.pending {
-            if pending.expired || MAX_WAITERS <= pending.waiters.len() + self.queue.len() {
-                return;
-            }
-            if pending.generation == self.generation && pending.format == format {
-                pending.waiters.push(transfer);
-            } else {
-                self.queue.push_back(Queued {
-                    deadline: Instant::now() + PASTE_TIMEOUT,
-                    transfer,
-                });
-            }
+        let waiter = Waiter {
+            deadline: Instant::now() + PASTE_TIMEOUT,
+            transfer,
+        };
+        let Some(pending) = &mut self.pending else {
+            self.request(format, vec![waiter]);
+            return;
+        };
+        // The reply to an earlier paste can still be on its way over a slow link, so pasting again waits for it.
+        let joins = pending.generation == self.generation && pending.format == format;
+        if (pending.expired && !joins) || MAX_WAITERS <= pending.waiters.len() + self.queue.len() {
+            return;
+        }
+        if joins {
+            pending.waiters.push(waiter);
         } else {
-            self.start(format, transfer);
+            self.queue.push_back(waiter);
         }
     }
 
-    fn start(&mut self, format: ClipboardFormatId, transfer: Transfer) {
+    fn request(&mut self, format: ClipboardFormatId, waiters: Vec<Waiter>) {
         self.pending = Some(Pending {
             format,
             generation: self.generation,
             deadline: Instant::now() + PASTE_TIMEOUT,
             expired: false,
-            waiters: vec![transfer],
+            waiters,
         });
         self.proxy
             .send_clipboard_message(ClipboardMessage::SendInitiatePaste(format));
@@ -283,30 +303,28 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
     /// [MS-RDPECLIP 2.2.5.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeclip/28c193b8-4cec-413e-a07b-9235e5e15f6b
     pub fn expire(&mut self, now: Instant) {
         if let Some(pending) = &mut self.pending {
-            if pending.deadline <= now {
-                pending.expired = true;
-                pending.waiters.clear();
-            }
+            pending.expired |= pending.deadline <= now;
+            pending.waiters.retain(|waiter| now < waiter.deadline);
         }
-        self.queue.retain(|queued| now < queued.deadline);
+        self.queue.retain(|waiter| now < waiter.deadline);
     }
 
     fn remote_data(&mut self, data: Option<Vec<u8>>) {
-        let Some(mut pending) = self.pending.take() else {
+        let Some(pending) = self.pending.take() else {
             debug!("Discarding an unsolicited clipboard response");
             return;
         };
-        if !pending.expired
-            && Instant::now() < pending.deadline
-            && pending.generation == self.generation
-            && self.owns_remote
-        {
+        // A late reply has no waiters left, but serves the next paste of the same content.
+        if pending.generation == self.generation && self.owns_remote {
             let decoded = data.filter(|data| data.len() <= MAX_TRANSFER_BYTES).and_then(|data| {
                 let result = match pending.format {
                     ClipboardFormatId::CF_UNICODETEXT => decode_text(&data),
                     ClipboardFormatId::CF_DIB => bitmap::dib_to_png(&data).map_err(|error| error.to_string()),
                     ClipboardFormatId::CF_DIBV5 => bitmap::dibv5_to_png(&data).map_err(|error| error.to_string()),
-                    _ => return None,
+                    // The only other format `paste` requests.
+                    _ => bitmap::validate_png(&data)
+                        .map(|()| data)
+                        .map_err(|error| error.to_string()),
                 };
                 match result {
                     Ok(data) => Some(data),
@@ -316,38 +334,34 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
                     }
                 }
             });
-            if decoded.is_none()
-                && pending.format == ClipboardFormatId::CF_DIBV5
-                && self
-                    .remote
-                    .iter()
-                    .any(|format| format.id() == ClipboardFormatId::CF_DIB)
-                && Instant::now() < pending.deadline
-            {
-                // This response completes the previous wire request. Keep
-                // its waiters and deadline, and prefer DIB until the next copy.
-                self.remote.retain(|format| format.id() != ClipboardFormatId::CF_DIBV5);
-                pending.format = ClipboardFormatId::CF_DIB;
-                self.pending = Some(pending);
-                self.proxy
-                    .send_clipboard_message(ClipboardMessage::SendInitiatePaste(ClipboardFormatId::CF_DIB));
-                return;
+            if decoded.is_none() && pending.format != ClipboardFormatId::CF_UNICODETEXT {
+                let is_other = |format: &ClipboardFormat| format.id() != pending.format;
+                let others: Vec<_> = self.remote.iter().filter(|format| is_other(format)).cloned().collect();
+                if let Some(format) = image_format(&others) {
+                    // Another format of the same picture may work. Prefer it until the next copy.
+                    // This response completes the previous wire request, so its waiters can move to a new one.
+                    self.remote = others;
+                    if !pending.waiters.is_empty() {
+                        self.request(format, pending.waiters);
+                        return;
+                    }
+                }
             }
             if let Some(data) = &decoded {
                 self.loops
                     .record_content(data, ClipboardSource::Remote, crate::native_now_ms());
                 self.cache.insert(pending.format, data.clone());
             }
-            for transfer in pending.waiters {
-                transfer.finish(decoded.clone());
+            for waiter in pending.waiters {
+                waiter.transfer.finish(decoded.clone());
             }
         }
         while self.pending.is_none() {
-            let Some(queued) = self.queue.pop_front() else {
+            let Some(waiter) = self.queue.pop_front() else {
                 break;
             };
-            if Instant::now() < queued.deadline {
-                self.paste(queued.transfer);
+            if Instant::now() < waiter.deadline {
+                self.paste(waiter.transfer);
             }
         }
     }
@@ -359,7 +373,7 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
             }
             let mime = match format {
                 ClipboardFormatId::CF_UNICODETEXT => TEXT,
-                ClipboardFormatId::CF_DIB | ClipboardFormatId::CF_DIBV5 => PNG,
+                LOCAL_PNG | ClipboardFormatId::CF_DIB | ClipboardFormatId::CF_DIBV5 => PNG,
                 _ => return Err("unsupported clipboard format".into()),
             };
             let data = self.os.read(mime)?.ok_or("clipboard format is no longer available")?;
@@ -377,6 +391,7 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
             self.loops
                 .record_content(&data, ClipboardSource::Local, crate::native_now_ms());
             match format {
+                LOCAL_PNG => Ok(data),
                 ClipboardFormatId::CF_UNICODETEXT => encode_text(&data),
                 ClipboardFormatId::CF_DIB => bitmap::png_to_cf_dib(&data).map_err(|error| error.to_string()),
                 ClipboardFormatId::CF_DIBV5 => bitmap::png_to_cf_dibv5(&data).map_err(|error| error.to_string()),
