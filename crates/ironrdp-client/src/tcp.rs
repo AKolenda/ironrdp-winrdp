@@ -3,6 +3,8 @@ use core::net::SocketAddr;
 use core::time::Duration;
 use std::io;
 
+use futures_util::StreamExt as _;
+use futures_util::stream::FuturesUnordered;
 use socket2::{SockRef, TcpKeepalive};
 use tokio::net::TcpStream;
 use tracing::warn;
@@ -35,107 +37,188 @@ fn interactive_tcp(stream: TcpStream) -> TcpStream {
     stream
 }
 
+/// How long an attempt runs alone before the next address is tried as well ([RFC 8305], "Connection Attempts").
+///
+/// [RFC 8305]: https://datatracker.ietf.org/doc/html/rfc8305#section-5
+const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
+
+/// How many addresses are tried at once, so that a name with many of them does not flood the network.
+///
+/// A computer with virtual network adapters can register several addresses that are unreachable from elsewhere.
+const MAX_ATTEMPTS: usize = 8;
+
 pub(crate) async fn connect_tcp(dest: &str, attempt_timeout: Option<Duration>) -> io::Result<TcpStream> {
-    let mut addresses = tokio::net::lookup_host(dest).await?;
-    let first = addresses
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{dest} resolved to no address")))?;
-    let (preferred, alternate): (Vec<_>, Vec<_>) = core::iter::once(first)
-        .chain(addresses)
-        .partition(|address| address.is_ipv4() == first.is_ipv4());
+    let addresses = alternate_families(tokio::net::lookup_host(dest).await?);
+    if addresses.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{dest} resolved to no address"),
+        ));
+    }
+    let attempts = addresses
+        .into_iter()
+        .map(|address| connect_address(address, attempt_timeout));
+    first_connected(attempts).await.map(interactive_tcp)
+}
 
-    let primary = connect_family(preferred, attempt_timeout);
-    let stream = if alternate.is_empty() {
-        primary.await?
-    } else {
-        first_connected(primary, connect_family(alternate, attempt_timeout)).await?
+/// Orders `addresses` so that the two families take turns, starting with the resolver's first choice.
+///
+/// Within a family the resolver's order is kept ([RFC 8305], "Sorting Addresses").
+///
+/// [RFC 8305]: https://datatracker.ietf.org/doc/html/rfc8305#section-4
+fn alternate_families(addresses: impl Iterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let mut addresses = addresses.peekable();
+    let Some(ipv4_first) = addresses.peek().map(SocketAddr::is_ipv4) else {
+        return Vec::new();
     };
-    Ok(interactive_tcp(stream))
+    let (preferred, alternate): (Vec<_>, Vec<_>) = addresses.partition(|address| address.is_ipv4() == ipv4_first);
+    let (mut preferred, mut alternate) = (preferred.into_iter(), alternate.into_iter());
+    core::iter::from_fn(|| {
+        core::mem::swap(&mut preferred, &mut alternate);
+        alternate.next().or_else(|| preferred.next())
+    })
+    .collect()
 }
 
-// Preserve address order within each family. Give the resolver's first
-// choice a head start (RFC 8305 §5), then allow one pending connect per
-// family. Only the winning stream carries RDP traffic.
+/// Returns the first connection of `attempts` to succeed, and drops the others.
+///
+/// The next attempt starts once the newest one has run for [`ATTEMPT_DELAY`], or as soon as one fails.
+/// The error is that of the last attempt to fail.
 async fn first_connected<T>(
-    primary: impl Future<Output = io::Result<T>>,
-    alternate: impl Future<Output = io::Result<T>>,
+    mut attempts: impl ExactSizeIterator<Item = impl Future<Output = io::Result<T>>>,
 ) -> io::Result<T> {
-    tokio::pin!(primary);
-    tokio::select! {
-        biased;
-        result = &mut primary => return match result {
-            Ok(stream) => Ok(stream),
-            Err(_) => alternate.await,
-        },
-        () = tokio::time::sleep(Duration::from_millis(250)) => {}
-    }
-    tokio::pin!(alternate);
-    tokio::select! {
-        biased;
-        result = &mut primary => match result {
-            Ok(stream) => Ok(stream),
-            Err(_) => alternate.await,
-        },
-        result = &mut alternate => match result {
-            Ok(stream) => Ok(stream),
-            Err(_) => primary.await,
-        },
-    }
-}
-
-async fn connect_family(addresses: Vec<SocketAddr>, timeout: Option<Duration>) -> io::Result<TcpStream> {
+    let mut running = FuturesUnordered::new();
     let mut last_error = io::ErrorKind::NotFound.into();
-    for address in addresses {
-        let connect = TcpStream::connect(address);
-        let result = if let Some(timeout) = timeout {
-            tokio::time::timeout(timeout, connect).await.unwrap_or_else(|_| {
-                Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("{address} did not accept the connection within {timeout:?}"),
-                ))
-            })
-        } else {
-            connect.await
-        };
-        match result {
-            Ok(stream) => return Ok(stream),
-            Err(error) => last_error = error,
+    loop {
+        running.extend(attempts.next());
+        let may_start_another = attempts.len() != 0 && running.len() < MAX_ATTEMPTS;
+        tokio::select! {
+            biased;
+            finished = running.next() => match finished {
+                Some(Ok(stream)) => return Ok(stream),
+                Some(Err(error)) => last_error = error,
+                None => return Err(last_error),
+            },
+            () = tokio::time::sleep(ATTEMPT_DELAY), if may_start_another => {}
         }
     }
-    Err(last_error)
+}
+
+async fn connect_address(address: SocketAddr, timeout: Option<Duration>) -> io::Result<TcpStream> {
+    let connect = TcpStream::connect(address);
+    let Some(timeout) = timeout else {
+        return connect.await;
+    };
+    tokio::time::timeout(timeout, connect).await.unwrap_or_else(|_| {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("{address} did not accept the connection within {timeout:?}"),
+        ))
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use core::future::{pending, ready};
+    use core::cell::Cell;
+    use core::future::pending;
 
     use tokio::time::{Instant, sleep};
 
     use super::*;
 
-    // oracle: RFC 8305 §5. An unreachable first family must not use up
-    // the entire address timeout. An immediate failure needs no delay.
-    #[tokio::test(start_paused = true)]
-    async fn another_family_can_win_without_waiting_out_the_connect_timeout() {
-        let start = Instant::now();
-        assert_eq!(first_connected(pending(), ready(Ok(1))).await.unwrap(), 1);
-        assert_eq!(start.elapsed(), Duration::from_millis(250));
-        let start = Instant::now();
-        let refused = ready(Err(io::ErrorKind::ConnectionRefused.into()));
-        assert_eq!(first_connected(refused, ready(Ok(2))).await.unwrap(), 2);
-        assert_eq!(start.elapsed(), Duration::ZERO);
+    type Attempt<'a> = futures_util::future::LocalBoxFuture<'a, io::Result<usize>>;
+
+    fn silent<'a>() -> Attempt<'a> {
+        Box::pin(pending())
     }
 
-    // oracle: RFC 8305 §5. Keep a connection in progress until another succeeds.
+    fn answers<'a>(delay_ms: u64, result: Result<usize, io::ErrorKind>) -> Attempt<'a> {
+        Box::pin(async move {
+            sleep(Duration::from_millis(delay_ms)).await;
+            result.map_err(io::Error::from)
+        })
+    }
+
+    // oracle: RFC 8305 §5. Each address that does not answer costs one attempt delay, and a failed one costs nothing.
     #[tokio::test(start_paused = true)]
-    async fn a_failed_fallback_does_not_abort_the_preferred_address() {
-        let preferred = async {
-            sleep(Duration::from_millis(500)).await;
-            Ok(1)
+    async fn unreachable_addresses_do_not_use_up_the_connect_timeout() {
+        let start = Instant::now();
+        let attempts = vec![silent(), silent(), answers(0, Ok(3))];
+        assert_eq!(first_connected(attempts.into_iter()).await.unwrap(), 3);
+        assert_eq!(start.elapsed(), Duration::from_millis(500));
+
+        let start = Instant::now();
+        let attempts = vec![answers(0, Err(io::ErrorKind::ConnectionRefused)), answers(0, Ok(2))];
+        assert_eq!(first_connected(attempts.into_iter()).await.unwrap(), 2);
+        assert!(start.elapsed() < Duration::from_millis(250));
+    }
+
+    // oracle: RFC 8305 §5. A responsive first address is the only connection, and a slow one stays in the race.
+    #[tokio::test(start_paused = true)]
+    async fn the_preferred_address_keeps_its_head_start() {
+        let unexpected = async { panic!("a responsive address should be the only connection") };
+        let attempts: Vec<Attempt<'_>> = vec![answers(200, Ok(1)), Box::pin(unexpected)];
+        assert_eq!(first_connected(attempts.into_iter()).await.unwrap(), 1);
+
+        let attempts = vec![answers(600, Ok(1)), answers(0, Err(io::ErrorKind::ConnectionRefused))];
+        assert_eq!(first_connected(attempts.into_iter()).await.unwrap(), 1);
+    }
+
+    // oracle: at most `MAX_ATTEMPTS` connections are open at once, every address is tried, and the last error is kept.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_address_list_is_tried_a_few_at_a_time() {
+        let (open, most) = (Cell::new(0), Cell::new(0));
+        let attempts: Vec<Attempt<'_>> = (0..12)
+            .map(|index| -> Attempt<'_> {
+                let (open, most) = (&open, &most);
+                Box::pin(async move {
+                    open.set(open.get() + 1);
+                    most.set(most.get().max(open.get()));
+                    sleep(Duration::from_secs(8)).await;
+                    open.set(open.get() - 1);
+                    Err(io::Error::other(format!("address {index}")))
+                })
+            })
+            .collect();
+        let error = first_connected(attempts.into_iter()).await.unwrap_err();
+        assert_eq!(error.to_string(), "address 11");
+        assert_eq!(most.get(), MAX_ATTEMPTS);
+    }
+
+    // oracle: RFC 8305 §4, with the resolver's first choice deciding which family leads.
+    #[test]
+    fn families_take_turns_in_the_order_of_the_resolver() {
+        let order = |addresses: &[&str]| {
+            alternate_families(addresses.iter().map(|address| address.parse().unwrap()))
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
         };
-        let refused = ready(Err(io::ErrorKind::ConnectionRefused.into()));
-        assert_eq!(first_connected(preferred, refused).await.unwrap(), 1);
-        let unexpected = async { panic!("a responsive primary should be the only connection") };
-        assert_eq!(first_connected(ready(Ok(2)), unexpected).await.unwrap(), 2);
+        assert_eq!(
+            order(&["[::1]:1", "[::2]:1", "[::3]:1", "10.0.0.1:1"]),
+            ["[::1]:1", "10.0.0.1:1", "[::2]:1", "[::3]:1"]
+        );
+        assert_eq!(
+            order(&["10.0.0.1:1", "[::1]:1", "[::2]:1"]),
+            ["10.0.0.1:1", "[::1]:1", "[::2]:1"]
+        );
+        assert_eq!(order(&["10.0.0.2:1", "10.0.0.1:1"]), ["10.0.0.2:1", "10.0.0.1:1"]);
+    }
+
+    // oracle: a socket that lost the race is closed, so its peer reads the end of the stream.
+    #[tokio::test]
+    async fn a_connection_that_lost_the_race_is_closed() {
+        use tokio::io::AsyncReadExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let loser = async move {
+            let _stream = TcpStream::connect(address).await?;
+            pending().await
+        };
+        let attempts: Vec<Attempt<'_>> = vec![Box::pin(loser), answers(0, Ok(2))];
+        assert_eq!(first_connected(attempts.into_iter()).await.unwrap(), 2);
+        let (mut peer, _) = listener.accept().await.unwrap();
+        assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
     }
 }
