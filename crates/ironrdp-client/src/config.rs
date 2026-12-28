@@ -176,6 +176,7 @@ pub struct Config {
     pub(crate) tcp_connect_attempt_timeout: Option<Duration>,
     pub(crate) initial_tcp_destination: Option<Destination>,
     pub(crate) connection_timeout: Duration,
+    pub(crate) sign_in: crate::rdp::SignIn,
     pub(crate) channels: ChannelConfig,
     pub(crate) administrative_session: bool,
     pub(crate) load_balance_info: Option<String>,
@@ -3696,6 +3697,7 @@ impl ConfigBuilder {
             tcp_connect_attempt_timeout: self.tcp_connect_attempt_timeout,
             initial_tcp_destination: self.initial_tcp_destination,
             connection_timeout: self.connection_timeout.unwrap_or(DEFAULT_CONNECTION_TIMEOUT),
+            sign_in: crate::rdp::SignIn::default(),
             channels: self.channels,
             #[cfg(feature = "w365")]
             applied_cloud_pc_policy,

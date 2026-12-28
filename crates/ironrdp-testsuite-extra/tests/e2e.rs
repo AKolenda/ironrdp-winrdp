@@ -11564,6 +11564,10 @@ async fn interrupted_session(after: AfterInterruption) -> (u32, u32, bool) {
                         attempts = attempt;
                         response.send(AutoReconnectDecision::Continue).unwrap();
                     }
+                    // Another interruption can come before the server has issued the next cookie.
+                    RdpOutputEvent::Authentication { .. } if 0 < attempts => {
+                        assert!(input.auto_reconnect_cookie_available(), "the cookie is kept");
+                    }
                     RdpOutputEvent::AutoReconnected => {
                         resumed += 1;
                         if closes_when_done {
