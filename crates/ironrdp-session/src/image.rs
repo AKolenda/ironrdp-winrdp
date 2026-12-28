@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use ironrdp_core::assert_impl;
+use ironrdp_egfx::compositor::OutputView;
 use ironrdp_egfx::picture::{PictureLayer, PictureLayers};
 use ironrdp_graphics::color_conversion::{rdp_15bit_to_rgb, rdp_16bit_to_rgb};
 use ironrdp_graphics::image_processing::{ImageRegion, ImageRegionMut, PixelFormat};
@@ -13,7 +14,30 @@ use crate::{SessionError, SessionErrorExt as _, SessionErrorKind, SessionResult,
 
 const TILE_SIZE: u16 = 64;
 
+/// A host's own frame, which graphics pipeline updates reach without a copy in the [`DecodedImage`] it shows.
+///
+/// See [`DecodedImage::with_direct_frame`].
+pub trait DirectFrame: Send {
+    /// Forgets what the frame shows: the image is black again.
+    fn invalidate(&mut self);
+
+    /// Paints `views`, in order, on the frame of an image of `size` pixels.
+    ///
+    /// Each view lies within the image.
+    fn paint(&mut self, size: (u16, u16), views: &[OutputView<'_>]);
+
+    /// Hands `write` tightly packed RGBA rows of what an image of `size` pixels shows.
+    ///
+    /// It gets none when nothing was painted for that image since [`Self::invalidate`].
+    fn read(&mut self, size: (u16, u16), write: &mut dyn FnMut(&ExclusiveRectangle, &[u8]));
+}
+
 pub struct DecodedImage {
+    direct_frame: Option<Box<dyn DirectFrame>>,
+    /// Whether something other than `direct_frame` was drawn on or read since the image was created or reset.
+    ///
+    /// INVARIANT: every byte of `data` is zero until then.
+    in_use: bool,
     pixel_format: PixelFormat,
     data: Vec<u8>,
     /// Graphics pipeline pictures not converted into `data` yet.
@@ -176,6 +200,8 @@ impl DecodedImage {
         let len = usize::from(width) * usize::from(height) * usize::from(pixel_format.bytes_per_pixel());
 
         Self {
+            direct_frame: None,
+            in_use: false,
             pixel_format,
             data: vec![0; len],
             layers: PictureLayers::default(),
@@ -199,11 +225,51 @@ impl DecodedImage {
         }
     }
 
+    /// Paints graphics pipeline updates on `frame` instead of this image, for a host that converts and shows them there.
+    ///
+    /// The image takes the pixels over the first time anything else draws on it or reads it, such as a bitmap update, a
+    /// drawing order or the software pointer.
+    /// Later graphics pipeline updates then go to the image as well, until the next graphics output reset.
+    /// [`Self::painted_directly`] tells the host which of the two happens.
+    #[must_use]
+    pub fn with_direct_frame(mut self, frame: Box<dyn DirectFrame>) -> Self {
+        self.direct_frame = Some(frame);
+        self
+    }
+
+    /// Whether the [`DirectFrame`] has everything there is to show, and [`Self::data`] nothing.
+    pub fn painted_directly(&self) -> bool {
+        self.direct_frame.is_some() && !self.in_use
+    }
+
+    /// Paints completed graphics pipeline updates on the [`DirectFrame`], and returns the regions painted.
+    ///
+    /// Returns `None` when they have to be applied to the image.
+    pub(crate) fn paint_directly(&mut self, views: &[OutputView<'_>]) -> Option<Vec<InclusiveRectangle>> {
+        let within = |region: &ExclusiveRectangle| {
+            region.left < region.right
+                && region.top < region.bottom
+                && region.right <= self.width
+                && region.bottom <= self.height
+        };
+        if self.in_use || views.is_empty() || !views.iter().all(|view| within(&view.region)) {
+            return None;
+        }
+        self.direct_frame.as_mut()?.paint((self.width, self.height), views);
+        let regions = views.iter().map(|view| InclusiveRectangle {
+            left: view.region.left,
+            top: view.region.top,
+            right: view.region.right - 1,
+            bottom: view.region.bottom - 1,
+        });
+        Some(regions.collect())
+    }
+
     pub fn pixel_format(&self) -> PixelFormat {
         self.pixel_format
     }
 
-    /// The pixels, out of date within [`Self::pictures`].
+    /// The pixels, out of date within [`Self::pictures`] and while [`Self::painted_directly`].
     pub fn data(&self) -> &[u8] {
         &self.data
     }
@@ -218,7 +284,7 @@ impl DecodedImage {
         &self.layers
     }
 
-    /// Converts every picture shown into [`Self::data`].
+    /// Brings all of [`Self::data`] up to date.
     pub fn resolve_pictures(&mut self) {
         let everything = InclusiveRectangle {
             left: 0,
@@ -229,13 +295,21 @@ impl DecodedImage {
         self.resolve(&everything);
     }
 
-    /// Converts the pictures shown within `area` into the pixels, which are about to be read or changed there.
+    /// Brings the pixels within `area` up to date, which are about to be read or changed there.
     fn resolve(&mut self, area: &InclusiveRectangle) {
+        let width = usize::from(self.width);
+        let offsets = self.pixel_format.channel_offsets();
+        if !core::mem::replace(&mut self.in_use, true)
+            && let Some(frame) = &mut self.direct_frame
+        {
+            let data = &mut self.data;
+            frame.read((self.width, self.height), &mut |shown, rgba| {
+                write_rgba(data, width, offsets, shown, rgba)
+            });
+        }
         if self.layers.is_empty() {
             return;
         }
-        let width = usize::from(self.width);
-        let offsets = self.pixel_format.channel_offsets();
         let data = &mut self.data;
         self.layers.resolve(&exclusive(area), |shown, rgba| {
             write_rgba(data, width, offsets, shown, rgba);
@@ -310,8 +384,15 @@ impl DecodedImage {
         // `clear` drops the length (keeping capacity) so the following `resize` zero-fills the
         // whole buffer in one pass, instead of zero-filling the grown tail and then the entire
         // buffer again.
-        self.data.clear();
+        // The pixels are still zero if nothing was written to them, and then stay without memory of their own.
+        if self.in_use {
+            self.data.clear();
+        }
         self.data.resize(len, 0);
+        self.in_use = false;
+        if let Some(frame) = &mut self.direct_frame {
+            frame.invalidate();
+        }
         self.layers.clear();
         self.width = width;
         self.height = height;

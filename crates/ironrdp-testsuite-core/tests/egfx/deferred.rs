@@ -1,10 +1,11 @@
 //! Pictures left unconverted must look exactly like converted ones, whatever happens to them afterwards.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ironrdp_core::encode_vec;
 use ironrdp_dvc::DvcProcessor as _;
 use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
+use ironrdp_egfx::compositor::OutputView;
 use ironrdp_egfx::decode::{DecodedFrame, DecoderError, DecoderResult, H264Decoder, Yuv420Frame};
 use ironrdp_egfx::pdu::{
     Avc420BitmapStream, Avc420Region, Avc444BitmapStream, CacheToSurfacePdu, CapabilitiesConfirmPdu,
@@ -16,9 +17,9 @@ use ironrdp_egfx::pdu::{
 use ironrdp_graphics::image_processing::PixelFormat as ImageFormat;
 use ironrdp_graphics::pointer::DecodedPointer;
 use ironrdp_graphics::zgfx::wrap_uncompressed;
-use ironrdp_pdu::geometry::ExclusiveRectangle;
+use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
 use ironrdp_session::composite_graphics_pipeline;
-use ironrdp_session::image::DecodedImage;
+use ironrdp_session::image::{DecodedImage, DirectFrame};
 use proptest::prelude::*;
 use rstest::rstest;
 
@@ -72,6 +73,17 @@ fn client(deferred: bool) -> GraphicsPipelineClient {
 fn send(client: &mut GraphicsPipelineClient, pdu: &GfxPdu) {
     let encoded = encode_vec(pdu).expect("encodes");
     client.process(0, &wrap_uncompressed(&encoded)).expect("accepted");
+}
+
+fn end_frame(client: &mut GraphicsPipelineClient, frame_id: u32) {
+    let timestamp = Timestamp {
+        milliseconds: 0,
+        seconds: 0,
+        minutes: 0,
+        hours: 0,
+    };
+    send(client, &GfxPdu::StartFrame(StartFramePdu { timestamp, frame_id }));
+    send(client, &GfxPdu::EndFrame(EndFramePdu { frame_id }));
 }
 
 fn picture(surface_id: u16, seed: u8, areas: &[ExclusiveRectangle]) -> GfxPdu {
@@ -304,16 +316,9 @@ impl Sessions {
 
     /// Completes the frame and returns whether both images and their damage match.
     fn frame(&mut self, frame_id: u32) -> bool {
-        self.send(&GfxPdu::StartFrame(StartFramePdu {
-            timestamp: Timestamp {
-                milliseconds: 0,
-                seconds: 0,
-                minutes: 0,
-                hours: 0,
-            },
-            frame_id,
-        }));
-        self.send(&GfxPdu::EndFrame(EndFramePdu { frame_id }));
+        for (client, _) in &mut self.0 {
+            end_frame(client, frame_id);
+        }
         let [deferred, converted] = &mut self.0;
         let deferred_change = composite_graphics_pipeline(&mut deferred.0, &mut deferred.1).expect("composites");
         let converted_change = composite_graphics_pipeline(&mut converted.0, &mut converted.1).expect("composites");
@@ -427,4 +432,144 @@ fn a_chroma_update_builds_on_what_an_uncovered_picture_left(#[case] codec: Codec
     let corner = area(0, 0, 64, 64);
     sessions.send(&avc444(1, codec, Encoding::CHROMA, 3, [&[], &[corner]]));
     assert!(sessions.frame(3));
+}
+
+/// The simplest frame that can take updates directly: every one is converted and copied at once.
+#[derive(Clone, Default)]
+struct PlainFrame(Arc<Mutex<(Vec<u8>, usize)>>);
+
+impl DirectFrame for PlainFrame {
+    fn invalidate(&mut self) {
+        self.0.lock().expect("frame").0.clear();
+    }
+
+    fn paint(&mut self, size: (u16, u16), views: &[OutputView<'_>]) {
+        let mut frame = self.0.lock().expect("frame");
+        let (pixels, width) = &mut *frame;
+        if pixels.is_empty() {
+            *width = usize::from(size.0);
+            *pixels = vec![0; *width * usize::from(size.1) * 4];
+        }
+        for view in views {
+            let mut converted = Vec::new();
+            let row_bytes = usize::from(view.region.right - view.region.left) * 4;
+            let (data, stride) = match &view.picture {
+                Some(layer) => {
+                    layer.to_rgba_into(&view.region, &mut converted);
+                    (converted.as_slice(), row_bytes)
+                }
+                None => (view.data.as_ref(), view.stride),
+            };
+            for (row, source) in (usize::from(view.region.top)..).zip(data.chunks(stride)) {
+                let start = (row * *width + usize::from(view.region.left)) * 4;
+                pixels[start..start + row_bytes].copy_from_slice(&source[..row_bytes]);
+            }
+        }
+    }
+
+    fn read(&mut self, _: (u16, u16), write: &mut dyn FnMut(&ExclusiveRectangle, &[u8])) {
+        let frame = self.0.lock().expect("frame");
+        let (pixels, width) = &*frame;
+        let right = u16::try_from(*width).expect("width");
+        for (top, row) in (0..).zip(pixels.chunks((width * 4).max(1))) {
+            write(&area(0, top, right, top + 1), row);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum MixedStep {
+    Step(Step),
+    /// A bitmap update outside the graphics pipeline.
+    Bitmap(ExclusiveRectangle, u8),
+    Reset(u16, u16),
+}
+
+fn any_mixed_step() -> impl Strategy<Value = MixedStep> {
+    prop_oneof![
+        20 => any_step().prop_map(MixedStep::Step),
+        1 => (any_area(), any::<u8>()).prop_map(|(area, shade)| MixedStep::Bitmap(area, shade)),
+        2 => prop_oneof![Just((WIDTH, HEIGHT)), Just((WIDTH / 2, HEIGHT)), Just((WIDTH + 32, HEIGHT + 16))]
+            .prop_map(|(width, height)| MixedStep::Reset(width, height)),
+    ]
+}
+
+// oracle: mutant the image losing what a frame has, or the frame missing what the image has
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
+
+    #[test]
+    fn directly_painted_updates_look_like_copied_ones(steps in prop::collection::vec(any_mixed_step(), 1..60)) {
+        let frame = PlainFrame::default();
+        let image = || DecodedImage::new(ImageFormat::RgbA32, WIDTH, HEIGHT);
+        let mut sessions = Sessions([(true, image().with_direct_frame(Box::new(frame.clone()))), (false, image())].map(
+            |(deferred, image)| {
+                let mut client = client(deferred);
+                setup(&mut client);
+                (client, image)
+            },
+        ));
+        let mut frame_id = 0;
+        for step in steps.into_iter().chain([MixedStep::Step(Step::EndFrame)]) {
+            match step {
+                MixedStep::Step(Step::Graphics(pdu)) => sessions.send(&pdu),
+                MixedStep::Step(Step::EndFrame) => {
+                    frame_id += 1;
+                    for (client, _) in &mut sessions.0 {
+                        end_frame(client, frame_id);
+                    }
+                    let [direct, copied] = &mut sessions.0;
+                    let direct_change = composite_graphics_pipeline(&mut direct.0, &mut direct.1).expect("composites");
+                    let copied_change = composite_graphics_pipeline(&mut copied.0, &mut copied.1).expect("composites");
+                    prop_assert_eq!(direct_change.region, copied_change.region);
+                }
+                MixedStep::Step(Step::MovePointer(x, y)) => {
+                    for (_, image) in &mut sessions.0 {
+                        image.update_pointer(pointer()).expect("pointer");
+                        image.move_pointer(x, y).expect("pointer");
+                    }
+                }
+                MixedStep::Step(Step::HidePointer) => {
+                    for (_, image) in &mut sessions.0 {
+                        image.hide_pointer().expect("pointer");
+                    }
+                }
+                MixedStep::Step(Step::Resolve) => {
+                    sessions.0[0].1.resolve_pictures();
+                    prop_assert!(!sessions.0[0].1.painted_directly());
+                }
+                MixedStep::Bitmap(area, shade) => {
+                    let target = InclusiveRectangle {
+                        left: area.left,
+                        top: area.top,
+                        right: area.right - 1,
+                        bottom: area.bottom - 1,
+                    };
+                    let pixels = usize::from(area.right - area.left) * usize::from(area.bottom - area.top);
+                    for (_, image) in &mut sessions.0 {
+                        image.apply_rgba32(&[shade, 7, 9, 255].repeat(pixels), &target, false).expect("applies");
+                    }
+                }
+                MixedStep::Reset(width, height) => {
+                    sessions.send(&GfxPdu::ResetGraphics(ResetGraphicsPdu {
+                        width: width.into(),
+                        height: height.into(),
+                        monitors: vec![],
+                    }));
+                }
+            }
+            let [(_, direct), (_, copied)] = &sessions.0;
+            if direct.painted_directly() {
+                prop_assert!(direct.data().iter().all(|&byte| byte == 0), "the image was written to");
+                let frame = frame.0.lock().expect("frame");
+                if frame.0.is_empty() {
+                    prop_assert!(copied.data().iter().all(|&byte| byte == 0), "nothing was painted");
+                } else {
+                    prop_assert_eq!(&frame.0, copied.data());
+                }
+            } else {
+                prop_assert_eq!(shown(direct), copied.data());
+            }
+        }
+    }
 }

@@ -1487,7 +1487,17 @@ pub fn composite_graphics_pipeline(
     }
     let mut region: Option<InclusiveRectangle> = None;
     let mut regions = Vec::new();
-    for view in gfx.drain_output_views() {
+    let views: Vec<_> = gfx.drain_output_views().collect();
+    if let Some(painted) = image.paint_directly(&views) {
+        drop(views);
+        return Ok(CompositedGraphics {
+            reset: output_reset.is_some(),
+            region: painted.iter().cloned().reduce(|a, b| a.union(&b)),
+            regions: painted,
+            window_updates: gfx.drain_window_updates(),
+        });
+    }
+    for view in views {
         // Views come in paint order, so each goes to the image before the next.
         let (changed, applied) = match view.picture {
             Some(picture) => {
