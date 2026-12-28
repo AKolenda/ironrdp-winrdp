@@ -861,8 +861,7 @@ pub(crate) async fn connect_avd_gateway(
             // The data channel is the transport, so the connection timeout starts now and bounds the graphics setup
             // too.
             #[cfg(feature = "dsgfx")]
-            let timer =
-                ConnectionTimer::start(outcome.avd_config.connection_timeout, ConnectStep::DirectStreamGraphics);
+            let timer = ConnectionTimer::start(&outcome.avd_config, ConnectStep::DirectStreamGraphics);
             #[cfg(feature = "dsgfx")]
             timer
                 .bound(async {
@@ -871,7 +870,7 @@ pub(crate) async fn connect_avd_gateway(
                 })
                 .await?;
             #[cfg(not(feature = "dsgfx"))]
-            let timer = ConnectionTimer::start(outcome.avd_config.connection_timeout, ConnectStep::Negotiation);
+            let timer = ConnectionTimer::start(&outcome.avd_config, ConnectStep::Negotiation);
             // Reads fail once the calling service ends the session, which ends the connection with the mapped reason.
             let channel = ironrdp_directstream_tokio::SessionChannel::new(connection.channel, connection.termination);
             return finish_gateway_connection(
@@ -968,7 +967,7 @@ pub(crate) async fn connect_avd_gateway(
             client_addr,
             tunnel_policy: GatewayTunnelPolicy::Http(ironrdp_mstsgu::GwTunnelPolicy::default()),
             udp_peer: outcome.shortpath_peer,
-            timer: ConnectionTimer::start(outcome.avd_config.connection_timeout, ConnectStep::Negotiation),
+            timer: ConnectionTimer::start(&outcome.avd_config, ConnectStep::Negotiation),
         },
         (input_sender, output_event_sender),
         cliprdr_factory,

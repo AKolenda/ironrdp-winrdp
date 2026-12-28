@@ -13,35 +13,66 @@ fn interactive_tcp(stream: TcpStream) -> TcpStream {
     if let Err(error) = stream.set_nodelay(true) {
         warn!(%error, "Could not enable TCP_NODELAY for interactive input");
     }
-    limit_silence(&SockRef::from(&stream), false);
+    PATIENT.apply(&SockRef::from(&stream));
     stream
 }
 
-/// Sets how soon the operating system probes a silent connection and gives it up: after 60 seconds, or after 25 when
-/// `impatient`.
-fn limit_silence(socket: &Socket, impatient: bool) {
-    let probes = TcpKeepalive::new().with_time(Duration::from_secs(if impatient { 5 } else { 30 }));
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "windows",
-        target_os = "android"
-    ))]
-    let probes = {
-        let (interval, retries) = if impatient { (2, 10) } else { (10, 3) };
-        probes
-            .with_interval(Duration::from_secs(interval))
-            .with_retries(retries)
-    };
-    if let Err(error) = socket.set_tcp_keepalive(&probes) {
-        warn!(%error, "Could not configure TCP keepalive");
-    }
-    // Keepalive probes alone do not help when keyboard data is already
-    // unacknowledged. Give a temporary outage time to recover, then let the
-    // session's existing transport-failure policy take over.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    if let Err(error) = socket.set_tcp_user_timeout(Some(Duration::from_secs(if impatient { 25 } else { 60 }))) {
-        warn!(%error, "Could not set TCP_USER_TIMEOUT");
+/// How soon the operating system probes a silent connection and gives it up.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Limits {
+    idle: u64,
+    interval: u64,
+    retries: u32,
+    give_up: u64,
+}
+
+const PATIENT: Limits = Limits {
+    idle: 30,
+    interval: 10,
+    retries: 3,
+    give_up: 60,
+};
+
+/// For an established connection that has gone silent and whose session can be resumed.
+const IMPATIENT: Limits = Limits {
+    idle: 5,
+    interval: 2,
+    retries: 10,
+    give_up: 25,
+};
+
+/// For a connection that is to resume a session, until it has.
+///
+/// Nothing else limits a sign-in, and losing the network then is the one failure that allows another attempt.
+const RESUMING: Limits = Limits {
+    idle: 5,
+    interval: 2,
+    retries: 5,
+    give_up: 15,
+};
+
+impl Limits {
+    fn apply(self, socket: &Socket) {
+        let probes = TcpKeepalive::new().with_time(Duration::from_secs(self.idle));
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "android"
+        ))]
+        let probes = probes
+            .with_interval(Duration::from_secs(self.interval))
+            .with_retries(self.retries);
+        if let Err(error) = socket.set_tcp_keepalive(&probes) {
+            warn!(%error, "Could not configure TCP keepalive");
+        }
+        // Keepalive probes alone do not help when keyboard data is already
+        // unacknowledged. Give a temporary outage time to recover, then let the
+        // session's existing transport-failure policy take over.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Err(error) = socket.set_tcp_user_timeout(Some(Duration::from_secs(self.give_up))) {
+            warn!(%error, "Could not set TCP_USER_TIMEOUT");
+        }
     }
 }
 
@@ -55,27 +86,33 @@ const SILENCE: Duration = Duration::from_secs(10);
 pub(crate) struct DeadLink {
     /// A second handle to the socket, because the stream itself is type-erased by the time the session runs.
     socket: Socket,
-    impatient: bool,
+    limits: Limits,
 }
 
 impl DeadLink {
-    pub(crate) fn watch(stream: &TcpStream) -> Option<Self> {
+    /// Watches `stream`, which is to resume an interrupted session when `resuming`.
+    pub(crate) fn watch(stream: &TcpStream, resuming: bool) -> Option<Self> {
         let socket = SockRef::from(stream)
             .try_clone()
             .inspect_err(|error| warn!(%error, "Could not watch the connection for silence"))
             .ok()?;
-        Some(Self {
-            socket,
-            impatient: false,
-        })
+        let limits = if resuming { RESUMING } else { PATIENT };
+        if resuming {
+            limits.apply(&socket);
+        }
+        Some(Self { socket, limits })
     }
 
     /// Applies the limits for a connection that has delivered nothing for `silence`.
     pub(crate) fn update(&mut self, resumable: bool, silence: Duration) {
-        let impatient = resumable && SILENCE <= silence;
-        if self.impatient != impatient {
-            self.impatient = impatient;
-            limit_silence(&self.socket, impatient);
+        let limits = if resumable && SILENCE <= silence {
+            IMPATIENT
+        } else {
+            PATIENT
+        };
+        if self.limits != limits {
+            self.limits = limits;
+            limits.apply(&self.socket);
         }
     }
 }
@@ -183,7 +220,7 @@ mod tests {
         let stream = connect_tcp(&address, None).await.unwrap();
         let limit = || SockRef::from(&stream).tcp_user_timeout().unwrap().unwrap();
         let patient = limit();
-        let mut link = DeadLink::watch(&stream).unwrap();
+        let mut link = DeadLink::watch(&stream, false).unwrap();
 
         link.update(false, Duration::from_secs(30));
         assert_eq!(limit(), patient, "without a cookie");
@@ -193,6 +230,11 @@ mod tests {
         assert!(limit() < patient, "in silence");
         link.update(true, Duration::ZERO);
         assert_eq!(limit(), patient, "once data arrives again");
+
+        let mut link = DeadLink::watch(&stream, true).unwrap();
+        assert!(limit() < patient, "while resuming");
+        link.update(true, Duration::ZERO);
+        assert_eq!(limit(), patient, "once resumed");
     }
 
     // oracle: RFC 8305 §5. Keep a connection in progress until another succeeds.
