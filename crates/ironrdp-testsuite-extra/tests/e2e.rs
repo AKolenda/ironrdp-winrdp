@@ -11119,6 +11119,136 @@ async fn client_recovers_after_the_active_transport_is_interrupted() {
     .await;
 }
 
+/// What the relay of [`interrupted_session`] does with the client's connections after the first one.
+enum AfterInterruption {
+    /// Nothing listens for this long, as while the server restarts, then connections work again.
+    Away(Duration),
+    /// The first connection works for a moment, then is closed without a reason.
+    Dropped,
+    /// The server refuses the sign-in.
+    Refused,
+}
+
+/// Interrupts a session that holds an auto-reconnect cookie, and returns how many attempts to reconnect the client made,
+/// how many succeeded, and whether the session ended without an error once the test closed it.
+async fn interrupted_session(after: AfterInterruption) -> (u32, u32, bool) {
+    use ironrdp_client::rdp::{AutoReconnectDecision, RdpClient, RdpOutputEvent};
+
+    let (server, display_tx) = auto_reconnect_server(false);
+    let events = server.event_sender().clone();
+    with_server(server, display_tx, async move |server_addr, _, _, _display_tx| {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (interrupt, interrupted) = oneshot::channel::<()>();
+        let closes_when_done = matches!(after, AfterInterruption::Away(_));
+        let relay = tokio::task::spawn_local(async move {
+            let mut listener = listener;
+            {
+                let (mut client, _) = listener.accept().await.unwrap();
+                let mut server = TcpStream::connect(server_addr).await.unwrap();
+                // Interrupting the session fails when this connection has already ended.
+                tokio::select! {
+                    done = interrupted => done.unwrap(),
+                    _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+                }
+                match after {
+                    AfterInterruption::Away(away) => {
+                        drop(listener);
+                        drop(client);
+                        tokio::time::sleep(away).await;
+                        listener = TcpListener::bind(address).await.unwrap();
+                    }
+                    AfterInterruption::Dropped => {}
+                    AfterInterruption::Refused => {
+                        // Without the cookie the server falls back to the credentials.
+                        events.send(ServerEvent::SetAutoReconnectCookie(None)).unwrap();
+                        events
+                            .send(ServerEvent::SetCredentials(server::Credentials {
+                                username: USERNAME.into(),
+                                password: "changed".into(),
+                                domain: None,
+                            }))
+                            .unwrap();
+                        // The server reads the event before the connection it is serving ends.
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+            }
+            while let Ok((mut client, _)) = listener.accept().await {
+                let mut server = TcpStream::connect(server_addr).await.unwrap();
+                let relayed = tokio::io::copy_bidirectional(&mut client, &mut server);
+                if matches!(after, AfterInterruption::Dropped) {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), relayed).await;
+                } else {
+                    let _ = relayed.await;
+                }
+            }
+        });
+        let config = shutdown_test_client_config(address, USERNAME, PASSWORD, false);
+        let (output_tx, mut output_rx) = ironrdp_client::output_channel::output_channel(64);
+        let client = RdpClient::new(config, output_tx).with_auto_reconnect(20);
+        let input = client.input_sender();
+        let client_task = tokio::task::spawn_local(client.run());
+
+        let outcome = tokio::time::timeout(Duration::from_secs(30), async {
+            while !input.auto_reconnect_cookie_available() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            interrupt.send(()).unwrap();
+            let (mut attempts, mut resumed) = (0, 0);
+            loop {
+                match output_rx.recv().await.expect("the client is running") {
+                    RdpOutputEvent::AutoReconnecting { attempt, response, .. } => {
+                        attempts = attempt;
+                        response.send(AutoReconnectDecision::Continue).unwrap();
+                    }
+                    RdpOutputEvent::AutoReconnected => {
+                        resumed += 1;
+                        if closes_when_done {
+                            input.request_graceful_close();
+                        }
+                    }
+                    RdpOutputEvent::Terminated(result) => break (attempts, resumed, result.is_ok()),
+                    RdpOutputEvent::ConnectionFailure(_) => break (attempts, resumed, false),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the session ends");
+        client_task.await.unwrap();
+        relay.abort();
+        outcome
+    })
+    .await
+}
+
+// oracle: spec MS-RDPBCGR §3.2.7.1 (automatic reconnection follows a network error)
+// oracle: mutant that gives up after the first refused connection
+#[tokio::test]
+async fn client_keeps_reconnecting_until_the_server_is_back() {
+    let (attempts, resumed, closed) = interrupted_session(AfterInterruption::Away(Duration::from_millis(1200))).await;
+    assert!(1 < attempts, "the first attempt found no server");
+    assert_eq!(resumed, 1);
+    assert!(closed);
+}
+
+// oracle: mutant that takes a session back again from the client the server gave it to
+#[tokio::test]
+async fn client_leaves_a_session_that_the_server_drops_right_after_reconnecting() {
+    let (attempts, resumed, closed) = interrupted_session(AfterInterruption::Dropped).await;
+    assert_eq!((attempts, resumed), (1, 1));
+    assert!(!closed);
+}
+
+// oracle: mutant that repeats a refused sign-in, which can lock the account
+#[tokio::test]
+async fn client_does_not_repeat_a_refused_sign_in() {
+    let (attempts, resumed, closed) = interrupted_session(AfterInterruption::Refused).await;
+    assert_eq!((attempts, resumed), (1, 0));
+    assert!(!closed);
+}
+
 // oracle: spec MS-RDPBCGR §3.2.7.1 (automatic reconnection follows a network error, not a requested close).
 #[tokio::test]
 async fn client_requested_shutdown_does_not_auto_reconnect() {

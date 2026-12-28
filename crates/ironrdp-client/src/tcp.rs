@@ -36,7 +36,10 @@ fn interactive_tcp(stream: TcpStream) -> TcpStream {
 }
 
 pub(crate) async fn connect_tcp(dest: &str, attempt_timeout: Option<Duration>) -> io::Result<TcpStream> {
-    let mut addresses = tokio::net::lookup_host(dest).await?;
+    // The operating system reports a resolver that cannot be reached without a portable error kind.
+    let mut addresses = tokio::net::lookup_host(dest)
+        .await
+        .map_err(|error| io::Error::new(io::ErrorKind::HostUnreachable, error))?;
     let first = addresses
         .next()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{dest} resolved to no address")))?;

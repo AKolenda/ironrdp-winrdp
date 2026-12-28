@@ -1774,6 +1774,9 @@ impl RdpClient {
     /// Enables automatic reconnection after an active-session interruption.
     ///
     /// A reconnect is attempted only when the server has supplied an auto-reconnect cookie.
+    /// The first attempt starts at once. While attempts fail on the network, further ones follow within
+    /// a few seconds of each other, up to `maximum_attempts` and for at most five minutes.
+    /// A refused sign-in or any other answer from the server ends the session.
     /// A value of zero disables retries. Pause new input before confirming a retry:
     /// queued events for the interrupted session are discarded on confirmation.
     #[must_use]
@@ -1950,6 +1953,8 @@ impl RdpClient {
         let auto_reconnect_policy = self.auto_reconnect_maximum_attempts.map(AutoReconnectPolicy::new);
         let mut auto_reconnect_cookie = None;
         let mut reconnect_attempt = 0;
+        let mut interruption = Interruption::starting(tokio::time::Instant::now());
+        let tcp_connect_attempt_timeout = self.config.tcp_connect_attempt_timeout;
         let mut server_redirections = 0;
         // Whether a Server Redirection PDU set up the next attempt, which then goes to its target.
         let mut just_redirected = false;
@@ -1980,230 +1985,173 @@ impl RdpClient {
                 .then_some(auto_reconnect_cookie.as_ref())
                 .flatten();
             let used_auto_reconnect_cookie = reconnect_cookie.is_some();
+            // A short attempt notices sooner that the network is back than one whose SYN waits to be sent again.
+            self.config.tcp_connect_attempt_timeout = if reconnect_attempt == 0 {
+                tcp_connect_attempt_timeout
+            } else {
+                Some(tcp_connect_attempt_timeout.map_or(RECONNECT_TCP_LIMIT, |limit| limit.min(RECONNECT_TCP_LIMIT)))
+            };
             #[cfg(feature = "telemetry")]
             let connection_started = Instant::now();
-            let (connection_outcome, framed, udp_tunnel) = match &self.config.transport {
-                Transport::Direct => match Box::pin(cancelable_operation(
-                    connect_direct(
-                        &self.config,
-                        &self.input_event_sender,
-                        &self.output_event_sender,
-                        cliprdr_factory,
-                        rdpdr_factory,
-                        reconnect_cookie,
-                    ),
-                    &mut self.close_receiver,
-                ))
-                .await
-                {
-                    Some(Ok(result)) => result,
-                    Some(Err(error)) => {
-                        if self
-                            .try_auto_reconnect(
-                                auto_reconnect_policy,
-                                &mut reconnect_attempt,
-                                auto_reconnect_cookie.as_ref(),
-                            )
-                            .await
-                        {
-                            continue;
-                        }
-                        if !self.send_output_event(RdpOutputEvent::ConnectionFailure(error)).await {
-                            self.emit_user_initiated_termination();
-                        }
-                        break;
-                    }
-                    None => {
-                        self.emit_user_initiated_termination();
-                        break;
-                    }
-                },
-
-                #[cfg(feature = "gateway")]
-                Transport::Gateway(gw) | Transport::GatewayRpch(gw) => {
-                    let gw = gw.clone();
-                    let use_rpch = matches!(&self.config.transport, Transport::GatewayRpch(_));
-                    let direct_config = gw.prefer_direct.then(|| self.config.clone());
-                    let gateway_connect = async {
-                        if use_rpch {
-                            connect_gateway_rpch(
-                                &self.config,
-                                &gw,
-                                &self.input_event_sender,
-                                &self.output_event_sender,
-                                cliprdr_factory,
-                                rdpdr_factory,
-                                reconnect_cookie,
-                            )
-                            .await
-                        } else {
-                            connect_gateway(
-                                &mut self.config,
-                                &gw,
-                                &self.input_event_sender,
-                                &self.output_event_sender,
-                                cliprdr_factory,
-                                rdpdr_factory,
-                                reconnect_cookie,
-                            )
-                            .await
-                        }
-                    };
-                    let connect_result = if let Some(direct_config) = &direct_config {
-                        Box::pin(connect_preferring_direct(
-                            &mut self.close_receiver,
+            // UNTESTED: every transport connects under the same limit and failure policy.
+            // The test suite only reconnects directly, so check the others when changing how attempts end.
+            let connect = async {
+                match &self.config.transport {
+                    Transport::Direct => {
+                        Box::pin(cancelable_operation(
                             connect_direct(
-                                direct_config,
+                                &self.config,
                                 &self.input_event_sender,
                                 &self.output_event_sender,
                                 cliprdr_factory,
                                 rdpdr_factory,
                                 reconnect_cookie,
                             ),
-                            || gateway_connect,
+                            &mut self.close_receiver,
                         ))
                         .await
-                    } else {
-                        Box::pin(cancelable_operation(gateway_connect, &mut self.close_receiver)).await
-                    };
+                    }
 
-                    match connect_result {
-                        Some(Ok(result)) => result,
-                        Some(Err(error)) => {
-                            if self
-                                .try_auto_reconnect(
-                                    auto_reconnect_policy,
-                                    &mut reconnect_attempt,
-                                    auto_reconnect_cookie.as_ref(),
+                    #[cfg(feature = "gateway")]
+                    Transport::Gateway(gw) | Transport::GatewayRpch(gw) => {
+                        let gw = gw.clone();
+                        let use_rpch = matches!(&self.config.transport, Transport::GatewayRpch(_));
+                        let direct_config = gw.prefer_direct.then(|| self.config.clone());
+                        let gateway_connect = async {
+                            if use_rpch {
+                                connect_gateway_rpch(
+                                    &self.config,
+                                    &gw,
+                                    &self.input_event_sender,
+                                    &self.output_event_sender,
+                                    cliprdr_factory,
+                                    rdpdr_factory,
+                                    reconnect_cookie,
                                 )
                                 .await
-                            {
-                                continue;
+                            } else {
+                                connect_gateway(
+                                    &mut self.config,
+                                    &gw,
+                                    &self.input_event_sender,
+                                    &self.output_event_sender,
+                                    cliprdr_factory,
+                                    rdpdr_factory,
+                                    reconnect_cookie,
+                                )
+                                .await
                             }
-                            if !self.send_output_event(RdpOutputEvent::ConnectionFailure(error)).await {
-                                self.emit_user_initiated_termination();
-                            }
-                            break;
+                        };
+                        if let Some(direct_config) = &direct_config {
+                            Box::pin(connect_preferring_direct(
+                                &mut self.close_receiver,
+                                connect_direct(
+                                    direct_config,
+                                    &self.input_event_sender,
+                                    &self.output_event_sender,
+                                    cliprdr_factory,
+                                    rdpdr_factory,
+                                    reconnect_cookie,
+                                ),
+                                || gateway_connect,
+                            ))
+                            .await
+                        } else {
+                            Box::pin(cancelable_operation(gateway_connect, &mut self.close_receiver)).await
                         }
-                        None => {
-                            self.emit_user_initiated_termination();
-                            break;
-                        }
+                    }
+
+                    Transport::RDCleanPath(rdcp) => {
+                        Box::pin(cancelable_operation(
+                            connect_rdcleanpath_transport(
+                                &self.config,
+                                rdcp,
+                                &self.input_event_sender,
+                                &self.output_event_sender,
+                                cliprdr_factory,
+                                rdpdr_factory,
+                                reconnect_cookie,
+                            ),
+                            &mut self.close_receiver,
+                        ))
+                        .await
+                    }
+
+                    #[cfg(windows)]
+                    Transport::NamedPipe { path } => {
+                        Box::pin(cancelable_operation(
+                            connect_named_pipe(
+                                &self.config,
+                                path,
+                                &self.input_event_sender,
+                                &self.output_event_sender,
+                                cliprdr_factory,
+                                rdpdr_factory,
+                                reconnect_cookie,
+                            ),
+                            &mut self.close_receiver,
+                        ))
+                        .await
+                    }
+
+                    #[cfg(windows)]
+                    Transport::HvSocket { service_id } => {
+                        Box::pin(cancelable_operation(
+                            connect_hvsocket(
+                                &self.config,
+                                service_id,
+                                &self.input_event_sender,
+                                &self.output_event_sender,
+                                cliprdr_factory,
+                                rdpdr_factory,
+                                reconnect_cookie,
+                            ),
+                            &mut self.close_receiver,
+                        ))
+                        .await
                     }
                 }
-
-                Transport::RDCleanPath(rdcp) => match Box::pin(cancelable_operation(
-                    connect_rdcleanpath_transport(
-                        &self.config,
-                        rdcp,
-                        &self.input_event_sender,
-                        &self.output_event_sender,
-                        cliprdr_factory,
-                        rdpdr_factory,
-                        reconnect_cookie,
-                    ),
-                    &mut self.close_receiver,
-                ))
-                .await
-                {
-                    Some(Ok(result)) => result,
-                    Some(Err(error)) => {
-                        if self
+            };
+            let connect_result = if reconnect_attempt == 0 {
+                connect.await
+            } else {
+                tokio::time::timeout(RECONNECT_ATTEMPT_LIMIT, connect)
+                    .await
+                    .unwrap_or_else(|_| {
+                        Some(Err(ironrdp_connector::custom_err!(
+                            "reconnect",
+                            io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                format!("the attempt did not finish within {RECONNECT_ATTEMPT_LIMIT:?}")
+                            )
+                        )))
+                    })
+            };
+            let (connection_outcome, framed, udp_tunnel) = match connect_result {
+                Some(Ok(result)) => result,
+                Some(Err(error)) => {
+                    if may_reconnect_after(&error)
+                        && self
                             .try_auto_reconnect(
                                 auto_reconnect_policy,
                                 &mut reconnect_attempt,
+                                &mut interruption,
                                 auto_reconnect_cookie.as_ref(),
                             )
                             .await
-                        {
-                            continue;
-                        }
-                        if !self.send_output_event(RdpOutputEvent::ConnectionFailure(error)).await {
-                            self.emit_user_initiated_termination();
-                        }
-                        break;
+                    {
+                        debug!(%error, "Reconnecting again after a network failure");
+                        continue;
                     }
-                    None => {
+                    if !self.send_output_event(RdpOutputEvent::ConnectionFailure(error)).await {
                         self.emit_user_initiated_termination();
-                        break;
                     }
-                },
-
-                #[cfg(windows)]
-                Transport::NamedPipe { path } => match Box::pin(cancelable_operation(
-                    connect_named_pipe(
-                        &self.config,
-                        path,
-                        &self.input_event_sender,
-                        &self.output_event_sender,
-                        cliprdr_factory,
-                        rdpdr_factory,
-                        reconnect_cookie,
-                    ),
-                    &mut self.close_receiver,
-                ))
-                .await
-                {
-                    Some(Ok(result)) => result,
-                    Some(Err(error)) => {
-                        if self
-                            .try_auto_reconnect(
-                                auto_reconnect_policy,
-                                &mut reconnect_attempt,
-                                auto_reconnect_cookie.as_ref(),
-                            )
-                            .await
-                        {
-                            continue;
-                        }
-                        if !self.send_output_event(RdpOutputEvent::ConnectionFailure(error)).await {
-                            self.emit_user_initiated_termination();
-                        }
-                        break;
-                    }
-                    None => {
-                        self.emit_user_initiated_termination();
-                        break;
-                    }
-                },
-
-                #[cfg(windows)]
-                Transport::HvSocket { service_id } => match Box::pin(cancelable_operation(
-                    connect_hvsocket(
-                        &self.config,
-                        service_id,
-                        &self.input_event_sender,
-                        &self.output_event_sender,
-                        cliprdr_factory,
-                        rdpdr_factory,
-                        reconnect_cookie,
-                    ),
-                    &mut self.close_receiver,
-                ))
-                .await
-                {
-                    Some(Ok(result)) => result,
-                    Some(Err(error)) => {
-                        if self
-                            .try_auto_reconnect(
-                                auto_reconnect_policy,
-                                &mut reconnect_attempt,
-                                auto_reconnect_cookie.as_ref(),
-                            )
-                            .await
-                        {
-                            continue;
-                        }
-                        if !self.send_output_event(RdpOutputEvent::ConnectionFailure(error)).await {
-                            self.emit_user_initiated_termination();
-                        }
-                        break;
-                    }
-                    None => {
-                        self.emit_user_initiated_termination();
-                        break;
-                    }
-                },
+                    break;
+                }
+                None => {
+                    self.emit_user_initiated_termination();
+                    break;
+                }
             };
 
             // A successful ARC connection consumes the session-bound cookie.
@@ -2245,6 +2193,7 @@ impl RdpClient {
                 }
             };
             let connection_established_at = tokio::time::Instant::now();
+            let reconnected = reconnect_attempt != 0;
 
             if !self
                 .send_output_event(RdpOutputEvent::Authentication {
@@ -2427,15 +2376,22 @@ impl RdpClient {
                         self.emit_user_initiated_termination();
                         break;
                     }
+                    // A client that took the session over may do so without the server saying why this one was dropped.
+                    // Taking it straight back would have the two clients drop each other forever.
+                    let taken_back = reconnected
+                        && connection_established_at.elapsed() < TAKEOVER_WINDOW
+                        && closed_by_server(&error);
                     let error = match transport_failure_end(error) {
                         Ok(error) => {
-                            if self
-                                .try_auto_reconnect(
-                                    auto_reconnect_policy,
-                                    &mut reconnect_attempt,
-                                    auto_reconnect_cookie.as_ref(),
-                                )
-                                .await
+                            if !taken_back
+                                && self
+                                    .try_auto_reconnect(
+                                        auto_reconnect_policy,
+                                        &mut reconnect_attempt,
+                                        &mut interruption,
+                                        auto_reconnect_cookie.as_ref(),
+                                    )
+                                    .await
                             {
                                 continue;
                             }
@@ -2498,6 +2454,7 @@ impl RdpClient {
         &mut self,
         policy: Option<AutoReconnectPolicy>,
         reconnect_attempt: &mut u32,
+        interruption: &mut Interruption,
         cookie: Option<&ServerAutoReconnect>,
     ) -> bool {
         if *self.graceful_close_receiver.borrow() || *self.close_receiver.borrow() {
@@ -2510,11 +2467,28 @@ impl RdpClient {
             return false;
         };
 
+        let now = tokio::time::Instant::now();
+        if *reconnect_attempt == 0 {
+            *interruption = Interruption::starting(now);
+        }
+        let Some(start) = interruption.next_start(attempt, now) else {
+            return false;
+        };
+
         *reconnect_attempt = attempt;
-        self.confirm_auto_reconnect(attempt, policy.maximum_attempts).await
+        let confirmed = self
+            .confirm_auto_reconnect(attempt, policy.maximum_attempts, start)
+            .await;
+        interruption.last_attempt = tokio::time::Instant::now();
+        confirmed
     }
 
-    async fn confirm_auto_reconnect(&mut self, attempt: u32, maximum_attempts: u32) -> bool {
+    async fn confirm_auto_reconnect(
+        &mut self,
+        attempt: u32,
+        maximum_attempts: u32,
+        start: tokio::time::Instant,
+    ) -> bool {
         let (response, receiver) = oneshot::channel();
         if !self
             .send_output_event(RdpOutputEvent::AutoReconnecting {
@@ -2549,10 +2523,9 @@ impl RdpClient {
             }
         }
 
-        // Keep bounded retries from exhausting their budget before a transient
-        // network failure has had time to clear. A close during the wait is
-        // handled by the connection loop before another connection attempt starts.
-        cancelable_operation(tokio::time::sleep(Duration::from_secs(1)), &mut self.close_receiver)
+        // A close during the wait is handled by the connection loop before
+        // another connection attempt starts.
+        cancelable_operation(tokio::time::sleep_until(start), &mut self.close_receiver)
             .await
             .is_some()
             && !*self.graceful_close_receiver.borrow()
@@ -2593,6 +2566,119 @@ impl AutoReconnectPolicy {
         } else {
             None
         }
+    }
+}
+
+/// How long an interrupted session keeps trying to come back.
+const AUTO_RECONNECT_WINDOW: Duration = Duration::from_secs(300);
+
+/// How long one reconnection attempt may take, from resolving the host name to the finished connection.
+const RECONNECT_ATTEMPT_LIMIT: Duration = Duration::from_secs(20);
+
+/// How long a reconnection attempt waits for each address to accept the TCP connection.
+const RECONNECT_TCP_LIMIT: Duration = Duration::from_secs(4);
+
+/// A server that closes a connection this soon after it reconnected has probably given the session to another client.
+const TAKEOVER_WINDOW: Duration = Duration::from_secs(10);
+
+/// Paces the attempts to reconnect one interrupted session.
+#[derive(Clone, Copy, Debug)]
+struct Interruption {
+    since: tokio::time::Instant,
+    last_attempt: tokio::time::Instant,
+}
+
+impl Interruption {
+    const fn starting(now: tokio::time::Instant) -> Self {
+        Self {
+            since: now,
+            last_attempt: now,
+        }
+    }
+
+    /// When `attempt` may start, or `None` once the session has been away for too long.
+    ///
+    /// The first attempt starts at once, because many interruptions end only the connection.
+    /// Later ones keep their distance from the start of the one before, so an attempt that took long to fail is
+    /// followed directly by the next.
+    fn next_start(self, attempt: u32, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
+        let interval = match attempt {
+            0 | 1 => Duration::ZERO,
+            2 => Duration::from_millis(500),
+            3 => Duration::from_secs(1),
+            _ => Duration::from_secs(2),
+        };
+        (now.duration_since(self.since) < AUTO_RECONNECT_WINDOW).then_some(self.last_attempt + interval)
+    }
+}
+
+/// Whether a connection that failed with `error` during a reconnection may be attempted again.
+///
+/// Only the network failing qualifies.
+/// Anything the server answered ends the session: repeating a refused sign-in can lock the account, and a certificate
+/// that is not trusted stays so.
+fn may_reconnect_after(error: &(dyn core::error::Error + 'static)) -> bool {
+    let mut source = Some(error);
+    while let Some(error) = source {
+        if error.is::<ClosedDuringSignIn>() {
+            return false;
+        }
+        if error.is::<ConnectionTimeout>() {
+            return true;
+        }
+        if let Some(error) = error.downcast_ref::<io::Error>() {
+            return matches!(ReadFailure::of(error), ReadFailure::Transport)
+                && (is_closed_by_peer(error.kind())
+                    || matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionRefused
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::NetworkUnreachable
+                            | io::ErrorKind::HostUnreachable
+                            | io::ErrorKind::NetworkDown
+                            | io::ErrorKind::AddrNotAvailable
+                    ));
+        }
+        source = error.source();
+    }
+    false
+}
+
+/// Whether the first I/O error in the chain of `error` is the server closing the connection.
+fn closed_by_server(error: &(dyn core::error::Error + 'static)) -> bool {
+    core::iter::successors(Some(error), |error| error.source())
+        .find_map(|error| error.downcast_ref::<io::Error>())
+        .is_some_and(|error| is_closed_by_peer(error.kind()))
+}
+
+fn is_closed_by_peer(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+    )
+}
+
+/// The server closed the connection after the client presented its credentials.
+///
+/// Servers without the `errorCode` field of the TSRequest structure ([MS-CSSP] section 2.2.1) refuse a sign-in this
+/// way, so the connection must not be attempted again.
+///
+/// [MS-CSSP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-cssp/6aac4dea-08ef-47a6-8747-22ea7f6d8685
+#[derive(Debug)]
+struct ClosedDuringSignIn(ironrdp_connector::ConnectorError);
+
+impl core::fmt::Display for ClosedDuringSignIn {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("the server closed the connection during the sign-in")
+    }
+}
+
+impl core::error::Error for ClosedDuringSignIn {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        Some(&self.0)
     }
 }
 
@@ -2740,6 +2826,17 @@ pub(crate) enum ConnectStep {
     Finalization,
 }
 
+impl ConnectStep {
+    fn presents_credentials(self) -> bool {
+        match self {
+            #[cfg(feature = "entra-auth")]
+            Self::EntraAuthentication => true,
+            Self::Finalization => true,
+            _ => false,
+        }
+    }
+}
+
 impl core::fmt::Display for ConnectStep {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
@@ -2796,16 +2893,23 @@ impl ConnectionTimer {
     ///
     /// [Overall connection timeout]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-client/PROTOCOL.md#overall-connection-timeout
     pub(crate) async fn bound<T>(&self, steps: impl Future<Output = ConnectorResult<T>>) -> ConnectorResult<T> {
-        let Some(deadline) = self.deadline else {
-            return steps.await;
+        let result = match self.deadline {
+            None => steps.await,
+            Some(deadline) => tokio::time::timeout_at(deadline, steps).await.unwrap_or_else(|_| {
+                let (timeout, step) = (self.timeout, self.step.get());
+                Err(ironrdp_connector::reason_err!(
+                    "connection timeout",
+                    "the connection did not complete within {timeout:?} of its transport connecting; {step} was still running"
+                )
+                .with_source(ConnectionTimeout { timeout, step }))
+            }),
         };
-        tokio::time::timeout_at(deadline, steps).await.unwrap_or_else(|_| {
-            let (timeout, step) = (self.timeout, self.step.get());
-            Err(ironrdp_connector::reason_err!(
-                "connection timeout",
-                "the connection did not complete within {timeout:?} of its transport connecting; {step} was still running"
-            )
-            .with_source(ConnectionTimeout { timeout, step }))
+        result.map_err(|error| {
+            if self.step.get().presents_credentials() && closed_by_server(&error) {
+                ironrdp_connector::custom_err!("sign-in", ClosedDuringSignIn(error))
+            } else {
+                error
+            }
         })
     }
 }
@@ -6800,9 +6904,14 @@ async fn active_session(
                     match udp_payload {
                     None => {
                         if active_stage.reliable_udp_dvc_tunnel_in_use() {
-                            return Ok(RdpControlFlow::TransportFailure(
+                            return Ok(tunnel_lost(
                                 ironrdp_session::general_err!("reliable UDP tunnel closed"),
-                            ));
+                                &mut reader,
+                                &mut active_stage,
+                                &mut image,
+                                close_receiver,
+                            )
+                            .await);
                         }
                         #[cfg(feature = "udp")]
                         {
@@ -7619,10 +7728,14 @@ async fn active_session(
                             ));
                         };
                         if let Err(error) = result {
-                            return Ok(RdpControlFlow::TransportFailure(ironrdp_session::custom_err!(
-                                "write reliable UDP tunnel data",
-                                error
-                            )));
+                            return Ok(tunnel_lost(
+                                ironrdp_session::custom_err!("write reliable UDP tunnel data", error),
+                                &mut reader,
+                                &mut active_stage,
+                                &mut image,
+                                close_receiver,
+                            )
+                            .await);
                         }
                     }
                 }
@@ -8541,13 +8654,45 @@ async fn active_session(
         }
     };
 
-    Ok(match active_stage.take_server_error_info() {
-        Some(error_info) => RdpControlFlow::ServerErrorInfo {
-            reason: disconnect_reason,
-            error_info,
-        },
-        None => RdpControlFlow::TerminatedGracefully(disconnect_reason),
-    })
+    Ok(terminated(&mut active_stage, disconnect_reason))
+}
+
+fn terminated(active_stage: &mut ActiveStage, reason: GracefulDisconnectReason) -> RdpControlFlow {
+    match active_stage.take_server_error_info() {
+        Some(error_info) => RdpControlFlow::ServerErrorInfo { reason, error_info },
+        None => RdpControlFlow::TerminatedGracefully(reason),
+    }
+}
+
+/// How a session ends once its reliable UDP tunnel failed with `error`.
+///
+/// A server that ends the session says why on the main connection, but closing the tunnel can reach the client first.
+/// Reconnecting then would take the session back from the client it was given to, so give the main connection a moment
+/// to deliver the reason.
+async fn tunnel_lost(
+    error: SessionError,
+    reader: &mut ironrdp_tokio::TokioFramed<tokio::io::ReadHalf<Box<dyn AsyncReadWrite + Unpin + Send + Sync>>>,
+    active_stage: &mut ActiveStage,
+    image: &mut DecodedImage,
+    close_receiver: &mut watch::Receiver<bool>,
+) -> RdpControlFlow {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    loop {
+        let read = cancelable_operation(tokio::time::timeout_at(deadline, reader.read_pdu()), close_receiver).await;
+        let (action, payload) = match read {
+            None => return RdpControlFlow::TerminatedGracefully(GracefulDisconnectReason::UserInitiated),
+            Some(Ok(Ok(frame))) => frame,
+            Some(Ok(Err(_)) | Err(_)) => return RdpControlFlow::TransportFailure(error),
+        };
+        let Ok(outputs) = active_stage.process(image, action, &payload, reader.last_read_at()) else {
+            return RdpControlFlow::TransportFailure(error);
+        };
+        for output in outputs {
+            if let ActiveStageOutput::Terminate(reason) = output {
+                return terminated(active_stage, reason);
+            }
+        }
+    }
 }
 
 #[cfg(feature = "clipboard")]
@@ -9792,7 +9937,8 @@ mod tests {
         };
         let policy = Some(AutoReconnectPolicy::new(1));
         let mut attempts = 0;
-        let interrupted = client.try_auto_reconnect(policy, &mut attempts, Some(&cookie));
+        let mut interruption = Interruption::starting(tokio::time::Instant::now());
+        let interrupted = client.try_auto_reconnect(policy, &mut attempts, &mut interruption, Some(&cookie));
         let viewer = async {
             let Some(RdpOutputEvent::AutoReconnecting {
                 response,
@@ -9816,8 +9962,107 @@ mod tests {
         let mut client = RdpClient::new(test_config_builder().build().unwrap(), output);
         client.input_sender().request_graceful_close();
         attempts = 0;
-        assert!(!client.try_auto_reconnect(policy, &mut attempts, Some(&cookie)).await);
+        assert!(
+            !client
+                .try_auto_reconnect(policy, &mut attempts, &mut interruption, Some(&cookie))
+                .await
+        );
         assert_eq!(attempts, 0);
+    }
+
+    // oracle: spec MS-RDPBCGR §2.2.2.3 (a server that ends the session says so on the main connection)
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_tunnel_waits_for_the_server_to_end_the_session() {
+        use tokio::io::AsyncWriteExt as _;
+
+        async fn ends_after(main_connection: &[u8]) -> RdpControlFlow {
+            let (client, mut server) = tokio::io::duplex(64);
+            server.write_all(main_connection).await.unwrap();
+            let stream: Box<dyn AsyncReadWrite + Unpin + Send + Sync> = Box::new(client);
+            let (mut reader, _writer) = split_tokio_framed(UpgradedFramed::new(stream));
+            let mut active_stage = ActiveStageBuilder {
+                static_channels: StaticChannelSet::new(),
+                user_channel_id: 1001,
+                io_channel_id: 1003,
+                message_channel_id: None,
+                share_id: 0,
+                compression_type: None,
+                enable_server_pointer: false,
+                pointer_software_rendering: false,
+            }
+            .build();
+            let mut image = DecodedImage::new(PixelFormat::RgbA32, 16, 16);
+            let (_close, mut close_receiver) = watch::channel(false);
+            let error = ironrdp_session::general_err!("reliable UDP tunnel closed");
+            tunnel_lost(error, &mut reader, &mut active_stage, &mut image, &mut close_receiver).await
+        }
+
+        // MCS Disconnect Provider Ultimatum with the reason rn-provider-initiated.
+        let ultimatum = [0x03, 0x00, 0x00, 0x09, 0x02, 0xf0, 0x80, 0x20, 0x80];
+        assert!(matches!(
+            ends_after(&ultimatum).await,
+            RdpControlFlow::TerminatedGracefully(GracefulDisconnectReason::ServerInitiated)
+        ));
+        assert!(matches!(ends_after(&[]).await, RdpControlFlow::TransportFailure(_)));
+    }
+
+    // oracle: closing the window while waiting for the next attempt must not wait for it.
+    #[tokio::test(start_paused = true)]
+    async fn user_close_ends_the_wait_for_a_later_attempt() {
+        let (output, mut events) = crate::output_channel::output_channel(2);
+        let mut client = RdpClient::new(test_config_builder().build().unwrap(), output);
+        let sender = client.input_sender();
+        let cookie = ServerAutoReconnect {
+            logon_id: 42,
+            random_bits: [0x42; 16],
+        };
+        let start = tokio::time::Instant::now();
+        let mut attempts = 5;
+        let mut interruption = Interruption::starting(start);
+        let policy = Some(AutoReconnectPolicy::new(200));
+        let retried = client.try_auto_reconnect(policy, &mut attempts, &mut interruption, Some(&cookie));
+        let viewer = async {
+            let Some(RdpOutputEvent::AutoReconnecting { response, .. }) = events.recv().await else {
+                panic!("expected automatic reconnect notification");
+            };
+            response.send(AutoReconnectDecision::Continue).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            sender.request_close();
+        };
+        let (retry, ()) = tokio::join!(retried, viewer);
+        assert!(!retry);
+        assert_eq!(start.elapsed(), Duration::from_millis(100));
+    }
+
+    // oracle: with_auto_reconnect promises a prompt first attempt and an end after five minutes.
+    #[tokio::test(start_paused = true)]
+    async fn reconnection_attempts_start_at_once_and_stop_after_five_minutes() {
+        let start = tokio::time::Instant::now();
+        let interruption = Interruption::starting(start);
+        assert_eq!(interruption.next_start(1, start), Some(start));
+        assert!(interruption.next_start(2, start).is_some_and(|next| start < next));
+        let late = start + Duration::from_secs(299);
+        assert!(interruption.next_start(100, late).is_some_and(|next| next <= late));
+        assert_eq!(interruption.next_start(100, start + Duration::from_secs(300)), None);
+    }
+
+    // oracle: spec MS-CSSP §2.2.1 (a server without `errorCode` refuses a sign-in by closing the connection)
+    #[tokio::test]
+    async fn only_network_failures_are_worth_another_attempt() {
+        async fn failing_during(step: ConnectStep, kind: io::ErrorKind) -> bool {
+            let timer = ConnectionTimer::start(Duration::from_secs(60), step);
+            let steps = async { Err::<(), _>(ironrdp_connector::custom_err!("read frame", io::Error::from(kind))) };
+            may_reconnect_after(&timer.bound(steps).await.unwrap_err())
+        }
+
+        assert!(failing_during(ConnectStep::Negotiation, io::ErrorKind::ConnectionReset).await);
+        assert!(failing_during(ConnectStep::TlsUpgrade, io::ErrorKind::UnexpectedEof).await);
+        assert!(failing_during(ConnectStep::Finalization, io::ErrorKind::TimedOut).await);
+        assert!(!failing_during(ConnectStep::Finalization, io::ErrorKind::ConnectionReset).await);
+        assert!(!failing_during(ConnectStep::Finalization, io::ErrorKind::UnexpectedEof).await);
+        // rustls reports an untrusted certificate as invalid data.
+        assert!(!failing_during(ConnectStep::TlsUpgrade, io::ErrorKind::InvalidData).await);
+        assert!(!may_reconnect_after(&ironrdp_connector::general_err!("access denied")));
     }
 
     // oracle: mutant decode error classified as a transport failure; error chain not followed past its first error
