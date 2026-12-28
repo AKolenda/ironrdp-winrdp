@@ -303,8 +303,11 @@ impl Framebuffer {
     ///
     /// Returns whether the host needs a notification, as [`Self::update_regions`] does.
     pub(crate) fn update_from(&mut self, image: &DecodedImage, regions: &[InclusiveRectangle]) -> bool {
-        let unannounced = core::mem::take(&mut self.unannounced);
-        if image.painted_directly() {
+        let unannounced = self.take_unannounced();
+        // The graphics thread can be ahead: a frame of another size belongs to the image that replaces this one.
+        let superseded =
+            image.has_direct_frame() && !self.stale && (image.width(), image.height()) != (self.width, self.height);
+        if image.painted_directly() || superseded {
             return unannounced;
         }
         unannounced | self.update_with_pictures(image.data(), image.pictures(), image.width(), image.height(), regions)
@@ -313,7 +316,7 @@ impl Framebuffer {
     /// Converts completed graphics pipeline updates straight from the surfaces they are on.
     ///
     /// Starts over with a black frame of `size` when what it shows is no longer the session's.
-    fn paint(&mut self, size: (u16, u16), views: &[OutputView<'_>]) {
+    pub(crate) fn paint(&mut self, size: (u16, u16), views: &[OutputView<'_>]) {
         self.unannounced |= self.dirty.is_empty();
         if self.stale || size != (self.width, self.height) {
             (self.width, self.height) = size;
@@ -363,7 +366,7 @@ impl Framebuffer {
     }
 
     /// Hands `write` all of the frame as RGBA rows, a few at a time, or none when it doesn't show an image of `size`.
-    fn read(&mut self, size: (u16, u16), write: &mut dyn FnMut(&ExclusiveRectangle, &[u8])) {
+    pub(crate) fn read(&mut self, size: (u16, u16), write: &mut dyn FnMut(&ExclusiveRectangle, &[u8])) {
         const ROWS: u16 = 16;
 
         if self.stale || size != (self.width, self.height) {
@@ -433,8 +436,9 @@ impl Framebuffer {
         self.present_time += elapsed;
     }
 
-    pub(crate) fn take_present_time(&mut self) -> Duration {
-        core::mem::take(&mut self.present_time)
+    /// Whether the host needs a notification of what was painted directly since the last call.
+    pub(crate) fn take_unannounced(&mut self) -> bool {
+        core::mem::take(&mut self.unannounced)
     }
 }
 
@@ -454,6 +458,13 @@ impl SharedFramebuffer {
         // unconverted, which the next update of that region repairs.
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// Takes the presenting time reported so far, or none of it while someone else has the frame.
+    pub(crate) fn take_present_time(&self) -> Duration {
+        self.0
+            .try_lock()
+            .map_or(Duration::ZERO, |mut frame| core::mem::take(&mut frame.present_time))
+    }
 }
 
 impl DirectFrame for SharedFramebuffer {
@@ -471,7 +482,7 @@ impl DirectFrame for SharedFramebuffer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use ironrdp_core::encode_vec;
     use ironrdp_dvc::DvcProcessor as _;
     use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
@@ -546,10 +557,10 @@ mod tests {
         assert_eq!(frame.take_dirty(), None);
     }
 
-    const WIDTH: u16 = 480;
-    const HEIGHT: u16 = 320;
+    pub(crate) const WIDTH: u16 = 480;
+    pub(crate) const HEIGHT: u16 = 320;
 
-    fn area(left: u16, top: u16, right: u16, bottom: u16) -> ExclusiveRectangle {
+    pub(crate) fn area(left: u16, top: u16, right: u16, bottom: u16) -> ExclusiveRectangle {
         ExclusiveRectangle {
             left,
             top,
@@ -558,12 +569,12 @@ mod tests {
         }
     }
 
-    struct Handler;
+    pub(crate) struct Handler;
 
     impl GraphicsPipelineHandler for Handler {}
 
     /// Returns a picture different at every pixel.
-    struct Pattern;
+    pub(crate) struct Pattern;
 
     impl H264Decoder for Pattern {
         fn decode(&mut self, _: &[u8]) -> DecoderResult<DecodedFrame> {
@@ -623,22 +634,23 @@ mod tests {
         }
 
         fn pixels(&self) -> (u16, u16, Vec<u32>) {
-            let mut frame = self.frame.lock().clone_shown();
-            frame.resolve_pictures();
-            (frame.width, frame.height, frame.pixels)
+            shown(&self.frame)
         }
     }
 
-    impl Framebuffer {
-        fn clone_shown(&self) -> Self {
-            Self {
-                pixels: self.pixels.clone(),
-                layers: self.layers.clone(),
-                width: self.width,
-                height: self.height,
-                ..Self::default()
-            }
-        }
+    /// The size and pixels a host shows, leaving the pictures of `frame` as they are.
+    pub(crate) fn shown(frame: &SharedFramebuffer) -> (u16, u16, Vec<u32>) {
+        let frame = frame.lock();
+        let mut copy = Framebuffer {
+            pixels: frame.pixels.clone(),
+            layers: frame.layers.clone(),
+            width: frame.width,
+            height: frame.height,
+            ..Framebuffer::default()
+        };
+        drop(frame);
+        copy.resolve_pictures();
+        (copy.width, copy.height, copy.pixels)
     }
 
     /// The channel messages of a frame.
@@ -679,7 +691,7 @@ mod tests {
         ]
     }
 
-    fn reset(width: u16, height: u16) -> GfxPdu {
+    pub(crate) fn reset(width: u16, height: u16) -> GfxPdu {
         GfxPdu::ResetGraphics(ResetGraphicsPdu {
             width: width.into(),
             height: height.into(),
@@ -687,7 +699,7 @@ mod tests {
         })
     }
 
-    fn fill(shade: u8, rectangle: ExclusiveRectangle) -> GfxPdu {
+    pub(crate) fn fill(shade: u8, rectangle: ExclusiveRectangle) -> GfxPdu {
         GfxPdu::SolidFill(SolidFillPdu {
             surface_id: 1,
             fill_pixel: Color {
@@ -700,7 +712,7 @@ mod tests {
         })
     }
 
-    fn picture(seed: u8, areas: &[ExclusiveRectangle]) -> GfxPdu {
+    pub(crate) fn picture(seed: u8, areas: &[ExclusiveRectangle]) -> GfxPdu {
         let regions: Vec<_> = areas
             .iter()
             .map(|area| Avc420Region::new(area.left, area.top, area.right, area.bottom, 22, 100))
@@ -714,7 +726,7 @@ mod tests {
         })
     }
 
-    fn scroll() -> GfxPdu {
+    pub(crate) fn scroll() -> GfxPdu {
         GfxPdu::SurfaceToSurface(SurfaceToSurfacePdu {
             source_surface_id: 1,
             destination_surface_id: 1,
@@ -749,15 +761,15 @@ mod tests {
             let before = sessions[0].pixels();
             let notified = sessions.each_mut().map(|session| session.process(pdus));
             assert_eq!(notified, [true; 2], "frame {at} had no damage pending");
-            let shown = sessions.each_ref().map(Session::pixels);
-            assert!(shown[0] == shown[1], "frame {at} differs");
+            let after = sessions.each_ref().map(Session::pixels);
+            assert!(after[0] == after[1], "frame {at} differs");
             assert!(sessions[0].image.painted_directly() && !sessions[1].image.painted_directly());
 
             let damage: Vec<_> = sessions[0].frame.lock().take_dirty_regions().collect();
             let _ = sessions[1].frame.lock().take_dirty();
-            let resized = (before.0, before.1) != (shown[0].0, shown[0].1);
-            for at in (0..shown[0].2.len()).filter(|&at| resized || before.2[at] != shown[0].2[at]) {
-                let (x, y) = (at % usize::from(shown[0].0), at / usize::from(shown[0].0));
+            let resized = (before.0, before.1) != (after[0].0, after[0].1);
+            for at in (0..after[0].2.len()).filter(|&at| resized || before.2[at] != after[0].2[at]) {
+                let (x, y) = (at % usize::from(after[0].0), at / usize::from(after[0].0));
                 let covers = |rect: &InclusiveRectangle| {
                     (usize::from(rect.left)..=usize::from(rect.right)).contains(&x)
                         && (usize::from(rect.top)..=usize::from(rect.bottom)).contains(&y)
