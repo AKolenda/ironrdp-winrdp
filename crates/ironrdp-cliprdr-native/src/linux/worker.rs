@@ -315,10 +315,12 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
 
     /// When [`Self::expire`] next has a waiter to give up on.
     fn next_deadline(&self) -> Option<Instant> {
-        let pending = self.pending.iter().filter(|pending| !pending.expired);
-        pending
+        let request = self.pending.iter().filter(|pending| !pending.expired);
+        // A paste that joined the request has a deadline of its own, which can be later.
+        let joined = self.pending.iter().flat_map(|pending| &pending.waiters);
+        request
             .map(|pending| pending.deadline)
-            .chain(self.queue.iter().map(|queued| queued.deadline))
+            .chain(joined.chain(&self.queue).map(|waiter| waiter.deadline))
             .min()
     }
 

@@ -465,6 +465,24 @@ fn pasting_again_waits_for_the_reply_under_way() {
     assert_eq!(requested(&recorder), [ClipboardFormatId::CF_UNICODETEXT]);
 }
 
+// oracle: mutant that only wakes up for the deadline of the request, which the first paste made
+#[test]
+fn a_paste_that_joined_an_expired_request_is_closed_on_time() {
+    let (mut worker, os, _recorder) = worker();
+    remote(&mut worker, &[ClipboardFormatId::CF_UNICODETEXT]);
+    let first = paste(&mut worker, &os, TEXT);
+    worker.expire(Instant::now() + PASTE_TIMEOUT);
+    assert_eq!(first.recv().unwrap(), None);
+
+    let second = paste(&mut worker, &os, TEXT);
+    let (sender, receiver) = mpsc::channel();
+    let thread = std::thread::spawn(move || worker.run(&receiver));
+    let limit = PASTE_TIMEOUT + core::time::Duration::from_secs(5);
+    assert_eq!(second.recv_timeout(limit), Ok(None));
+    sender.send(Command::Shutdown).unwrap();
+    thread.join().unwrap();
+}
+
 #[test]
 fn a_late_reply_is_dropped_once_the_clipboard_changes() {
     let (mut worker, os, recorder) = worker();
