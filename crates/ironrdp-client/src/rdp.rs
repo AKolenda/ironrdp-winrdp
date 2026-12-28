@@ -96,7 +96,7 @@ use ironrdp_rdpewa_native::{WindowsRdpewaBackend, WindowsRdpewaSessionState};
 use crate::config::{Config, RDCleanPathConfig, Transport};
 use crate::framebuffer::SharedFramebuffer;
 use crate::rail::{RailClient, RailControlEvent, RailEvent, RailInputEvent, RailSvcMessages};
-use crate::tcp::connect_tcp;
+use crate::tcp::{DeadLink, connect_tcp};
 use ironrdp_rail::pdu::{ExecutePdu, ExecuteResultPdu};
 
 // ── Public event types ────────────────────────────────────────────────────────
@@ -1993,6 +1993,7 @@ impl RdpClient {
             };
             #[cfg(feature = "telemetry")]
             let connection_started = Instant::now();
+            let mut link = None;
             // UNTESTED: every transport connects under the same limit and failure policy.
             // The test suite only reconnects directly, so check the others when changing how attempts end.
             let connect = async {
@@ -2006,6 +2007,7 @@ impl RdpClient {
                                 cliprdr_factory,
                                 rdpdr_factory,
                                 reconnect_cookie,
+                                &mut link,
                             ),
                             &mut self.close_receiver,
                         ))
@@ -2052,6 +2054,8 @@ impl RdpClient {
                                     cliprdr_factory,
                                     rdpdr_factory,
                                     reconnect_cookie,
+                                    // The gateway may still replace this connection.
+                                    &mut None,
                                 ),
                                 || gateway_connect,
                             ))
@@ -2167,7 +2171,7 @@ impl RdpClient {
                 ConnectionOutcome::Connected(connection_result) => connection_result,
                 ConnectionOutcome::Redirected(redirection) => {
                     // The redirecting server is done with this connection.
-                    drop((framed, udp_tunnel));
+                    drop((framed, udp_tunnel, link));
                     match self
                         .follow_server_redirection(&redirection, &mut server_redirections)
                         .await
@@ -2255,6 +2259,7 @@ impl RdpClient {
                 framed,
                 connection_result,
                 udp_tunnel,
+                link.filter(|_| auto_reconnect_policy.is_some_and(|policy| 0 < policy.maximum_attempts)),
                 self.config.rail_initial_execute.clone(),
                 &self.output_event_sender,
                 self.framebuffer.as_ref(),
@@ -4509,6 +4514,7 @@ async fn connect_direct(
     cliprdr_factory: CliprdrFactoryRef<'_>,
     rdpdr_factory: RdpdrFactoryRef<'_>,
     auto_reconnect_cookie: Option<&ServerAutoReconnect>,
+    link: &mut Option<DeadLink>,
 ) -> ConnectorResult<ConnectOutput> {
     #[cfg(feature = "nano")]
     if let Some((stream, client_addr)) = crate::nano_bridge::open(config).await {
@@ -4532,6 +4538,7 @@ async fn connect_direct(
     }
 
     let stream = tcp_connect_destination(config).await?;
+    *link = DeadLink::watch(&stream);
     #[cfg(feature = "vmconnect")]
     let pcb_deadline = tokio::time::Instant::now() + ironrdp_vmconnect::PCB_TRANSMIT_DEADLINE;
     let client_addr = stream
@@ -6513,6 +6520,7 @@ async fn active_session(
     connection_result: ConnectionResult,
     #[cfg(feature = "udp")] mut udp_tunnel: UdpTunnel,
     #[cfg(not(feature = "udp"))] _udp_tunnel: UdpTunnel,
+    mut link: Option<DeadLink>,
     initial_rail_execute: Option<ExecutePdu>,
     output_event_sender: &crate::output_channel::OutputEventSender,
     framebuffer: Option<&SharedFramebuffer>,
@@ -6614,6 +6622,7 @@ async fn active_session(
     // corner.
     let now = tokio::time::Instant::now();
     let mut last_input = now;
+    let mut last_heard = now;
     let mut last_mouse_pos = (desktop_size.width / 2, desktop_size.height / 2);
     let mut input_batcher = FastPathInputBatcher::new(input_send_interval, now);
     let mut input_priority = InputPriority::default();
@@ -6665,6 +6674,10 @@ async fn active_session(
     let mut media_redirection = crate::media_redirection::MediaRedirection::default();
 
     let disconnect_reason = 'outer: loop {
+        // The cleanup timer runs this at least every five seconds.
+        if let Some(link) = &mut link {
+            link.update(auto_reconnect_cookie.is_some(), last_heard.elapsed());
+        }
         let shutting_down = graceful_shutdown_sent && initial_outputs.is_none();
         let framebuffer_size = (image.width(), image.height());
         let resize_deadline = resize_queue.deadline();
@@ -6820,6 +6833,7 @@ async fn active_session(
                         }
                     };
                     trace!(?action, frame_length = payload.len(), "Frame received");
+                    last_heard = tokio::time::Instant::now();
                     let processing_started = Instant::now();
                     let mut outputs =
                         active_stage.process(&mut image, action, &payload, reader.last_read_at())?;
@@ -6901,6 +6915,7 @@ async fn active_session(
                         core::future::pending::<Option<Vec<u8>>>().await
                     }
                 }, if !defer_read => {
+                    last_heard = tokio::time::Instant::now();
                     match udp_payload {
                     None => {
                         if active_stage.reliable_udp_dvc_tunnel_in_use() {
@@ -8879,6 +8894,7 @@ pub async fn __test_active_session(
         UpgradedFramed::new(Box::new(tcp)),
         connection,
         tunnel,
+        None,
         None,
         &output,
         None,
