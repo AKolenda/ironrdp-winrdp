@@ -14,9 +14,11 @@ use core::time::Duration;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub use ironrdp_egfx::avc444::Avc444Layout;
+use ironrdp_egfx::compositor::OutputView;
 use ironrdp_egfx::picture::PictureLayers;
 pub use ironrdp_egfx::picture::{PictureLayer, SharedPicture};
 use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle, Rectangle as _};
+use ironrdp_session::image::{DecodedImage, DirectFrame};
 use smallvec::SmallVec;
 
 type Damage = SmallVec<[InclusiveRectangle; 8]>;
@@ -61,6 +63,11 @@ fn convert_pixels(source: &[u8], target: &mut [u32]) {
     }
 }
 
+/// The reverse of [`convert_pixels`], with an opaque alpha.
+fn convert_to_rgba(source: &[u32], target: &mut Vec<u8>) {
+    target.extend(source.iter().flat_map(|pixel| ((pixel << 8) | 0xFF).to_be_bytes()));
+}
+
 /// Writes tightly packed RGBA rows into `area` of a frame `stride` pixels wide.
 fn write_pixels(pixels: &mut [u32], stride: usize, area: &ExclusiveRectangle, rgba: &[u8]) {
     let columns = usize::from(area.right - area.left);
@@ -98,6 +105,8 @@ pub struct Framebuffer {
     dirty: Damage,
     /// The next update converts the whole image rather than only its region.
     stale: bool,
+    /// Directly painted damage the host has no notification for yet.
+    unannounced: bool,
     /// Time the host reported spending on presenting since the session last read it.
     present_time: Duration,
 }
@@ -290,8 +299,99 @@ impl Framebuffer {
         needs_notification
     }
 
+    /// Takes over the changed `regions` of the session's image, unless they were painted here directly.
+    ///
+    /// Returns whether the host needs a notification, as [`Self::update_regions`] does.
+    pub(crate) fn update_from(&mut self, image: &DecodedImage, regions: &[InclusiveRectangle]) -> bool {
+        let unannounced = core::mem::take(&mut self.unannounced);
+        if image.painted_directly() {
+            return unannounced;
+        }
+        unannounced | self.update_with_pictures(image.data(), image.pictures(), image.width(), image.height(), regions)
+    }
+
+    /// Converts completed graphics pipeline updates straight from the surfaces they are on.
+    ///
+    /// Starts over with a black frame of `size` when what it shows is no longer the session's.
+    fn paint(&mut self, size: (u16, u16), views: &[OutputView<'_>]) {
+        self.unannounced |= self.dirty.is_empty();
+        if self.stale || size != (self.width, self.height) {
+            (self.width, self.height) = size;
+            self.pixels.clear();
+            self.pixels.resize(usize::from(size.0) * usize::from(size.1), 0);
+            self.layers.clear();
+            self.stale = false;
+            self.dirty.clear();
+            self.dirty.push(InclusiveRectangle {
+                left: 0,
+                top: 0,
+                right: size.0.saturating_sub(1),
+                bottom: size.1.saturating_sub(1),
+            });
+        }
+        // Showing a picture converts what is left of the previous one, so first take out every region.
+        for view in views {
+            self.layers.overwrite(&view.region);
+        }
+        let stride = usize::from(self.width);
+        for view in views {
+            let region = &view.region;
+            if let Some(layer) = &view.picture {
+                let pixels = &mut self.pixels;
+                self.layers.show(layer.clone(), |area, rgba| {
+                    write_pixels(pixels, stride, area, rgba);
+                });
+            } else {
+                // Views come in paint order, and this one can lie over the picture of one before it.
+                self.layers.overwrite(region);
+                let (left, right) = (usize::from(region.left), usize::from(region.right));
+                let rows = usize::from(region.top)..usize::from(region.bottom);
+                for (row, source) in rows.zip(view.data.chunks(view.stride)) {
+                    convert_pixels(source, &mut self.pixels[row * stride + left..row * stride + right]);
+                }
+            }
+            record_damage(
+                &mut self.dirty,
+                InclusiveRectangle {
+                    left: region.left,
+                    top: region.top,
+                    right: region.right - 1,
+                    bottom: region.bottom - 1,
+                },
+            );
+        }
+    }
+
+    /// Hands `write` all of the frame as RGBA rows, a few at a time, or none when it doesn't show an image of `size`.
+    fn read(&mut self, size: (u16, u16), write: &mut dyn FnMut(&ExclusiveRectangle, &[u8])) {
+        const ROWS: u16 = 16;
+
+        if self.stale || size != (self.width, self.height) {
+            return;
+        }
+        self.resolve_pictures();
+        let columns = usize::from(self.width);
+        let mut rgba = Vec::with_capacity(columns * usize::from(ROWS) * 4);
+        for top in (0..self.height).step_by(usize::from(ROWS)) {
+            let band = ExclusiveRectangle {
+                left: 0,
+                top,
+                right: self.width,
+                bottom: top.saturating_add(ROWS).min(self.height),
+            };
+            rgba.clear();
+            convert_to_rgba(
+                &self.pixels[usize::from(band.top) * columns..usize::from(band.bottom) * columns],
+                &mut rgba,
+            );
+            write(&band, &rgba);
+        }
+    }
+
     /// Replaces the whole frame, for hosts that also receive full frames such as
     /// [`RdpOutputEvent::Image`](crate::rdp::RdpOutputEvent::Image).
+    ///
+    /// A session keeping the desktop here paints on it directly, so what it had painted before is lost.
     ///
     /// Returns `true` when the frame had no pending dirty area before, as [`Self::update`] does.
     /// The next [`Self::update`] converts its whole image, since the frame no longer mirrors it.
@@ -356,8 +456,35 @@ impl SharedFramebuffer {
     }
 }
 
+impl DirectFrame for SharedFramebuffer {
+    fn invalidate(&mut self) {
+        self.lock().invalidate();
+    }
+
+    fn paint(&mut self, size: (u16, u16), views: &[OutputView<'_>]) {
+        self.lock().paint(size, views);
+    }
+
+    fn read(&mut self, size: (u16, u16), write: &mut dyn FnMut(&ExclusiveRectangle, &[u8])) {
+        self.lock().read(size, write);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use ironrdp_core::encode_vec;
+    use ironrdp_dvc::DvcProcessor as _;
+    use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
+    use ironrdp_egfx::decode::{DecodedFrame, DecoderError, DecoderResult, H264Decoder, Yuv420Frame};
+    use ironrdp_egfx::pdu::{
+        Avc420Region, CapabilitiesConfirmPdu, CapabilitiesV8Flags, CapabilitySet, Codec1Type, Color, CreateSurfacePdu,
+        EndFramePdu, GfxPdu, MapSurfaceToOutputPdu, PixelFormat as SurfaceFormat, Point, ResetGraphicsPdu,
+        SolidFillPdu, StartFramePdu, SurfaceToSurfacePdu, Timestamp, WireToSurface1Pdu, encode_avc420_bitmap_stream,
+    };
+    use ironrdp_graphics::image_processing::PixelFormat;
+    use ironrdp_graphics::zgfx::wrap_uncompressed;
+    use ironrdp_session::composite_graphics_pipeline;
+
     use super::*;
 
     fn point(x: u16, y: u16) -> InclusiveRectangle {
@@ -417,5 +544,246 @@ mod tests {
         );
         assert!(!frame.update(&[1; 16], 2, 2, &point(3, 3)));
         assert_eq!(frame.take_dirty(), None);
+    }
+
+    const WIDTH: u16 = 480;
+    const HEIGHT: u16 = 320;
+
+    fn area(left: u16, top: u16, right: u16, bottom: u16) -> ExclusiveRectangle {
+        ExclusiveRectangle {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    struct Handler;
+
+    impl GraphicsPipelineHandler for Handler {}
+
+    /// Returns a picture different at every pixel.
+    struct Pattern;
+
+    impl H264Decoder for Pattern {
+        fn decode(&mut self, _: &[u8]) -> DecoderResult<DecodedFrame> {
+            Err(DecoderError::msg("only decodes to planes"))
+        }
+
+        fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
+            let (columns, rows) = (usize::from(WIDTH), usize::from(HEIGHT));
+            let mut value = *data.last().expect("a picture");
+            let mut plane = |samples| {
+                core::iter::repeat_with(|| {
+                    value = value.wrapping_mul(5).wrapping_add(17);
+                    value
+                })
+                .take(samples)
+                .collect::<Vec<_>>()
+            };
+            let quarter = columns * rows / 4;
+            let (y, u, v) = (plane(columns * rows), plane(quarter), plane(quarter));
+            Yuv420Frame::new(WIDTH, HEIGHT, y, columns, u, v, columns / 2)
+        }
+
+        fn supports_yuv420(&self) -> bool {
+            true
+        }
+    }
+
+    /// A session keeping its desktop in `frame`.
+    struct Session {
+        gfx: GraphicsPipelineClient,
+        image: DecodedImage,
+        frame: SharedFramebuffer,
+    }
+
+    impl Session {
+        fn new(direct: bool) -> Self {
+            let frame = SharedFramebuffer::new();
+            let mut image = DecodedImage::new(PixelFormat::RgbA32, WIDTH, HEIGHT);
+            if direct {
+                image = image.with_direct_frame(Box::new(frame.clone()));
+            }
+            Self {
+                gfx: GraphicsPipelineClient::new(Box::new(Handler), Some(Box::new(Pattern)))
+                    .with_deferred_pictures(true),
+                image,
+                frame,
+            }
+        }
+
+        /// Processes one frame, and returns whether the host needs a notification.
+        fn process(&mut self, pdus: &[GfxPdu]) -> bool {
+            for message in frame(1, pdus) {
+                self.gfx.process(0, &message).expect("accepted");
+            }
+            let composited = composite_graphics_pipeline(&mut self.gfx, &mut self.image).expect("composites");
+            self.frame.lock().update_from(&self.image, &composited.regions)
+        }
+
+        fn pixels(&self) -> (u16, u16, Vec<u32>) {
+            let mut frame = self.frame.lock().clone_shown();
+            frame.resolve_pictures();
+            (frame.width, frame.height, frame.pixels)
+        }
+    }
+
+    impl Framebuffer {
+        fn clone_shown(&self) -> Self {
+            Self {
+                pixels: self.pixels.clone(),
+                layers: self.layers.clone(),
+                width: self.width,
+                height: self.height,
+                ..Self::default()
+            }
+        }
+    }
+
+    /// The channel messages of a frame.
+    pub(crate) fn frame(frame_id: u32, pdus: &[GfxPdu]) -> Vec<Vec<u8>> {
+        let timestamp = Timestamp {
+            milliseconds: 0,
+            seconds: 0,
+            minutes: 0,
+            hours: 0,
+        };
+        let start = GfxPdu::StartFrame(StartFramePdu { timestamp, frame_id });
+        let end = GfxPdu::EndFrame(EndFramePdu { frame_id });
+        core::iter::once(&start)
+            .chain(pdus)
+            .chain([&end])
+            .map(|pdu| wrap_uncompressed(&encode_vec(pdu).expect("encodes")))
+            .collect()
+    }
+
+    /// Confirms the capabilities and shows a surface on all of the desktop.
+    pub(crate) fn setup() -> Vec<GfxPdu> {
+        vec![
+            GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(&CapabilitySet::V8 {
+                flags: CapabilitiesV8Flags::empty(),
+            })),
+            reset(WIDTH, HEIGHT),
+            GfxPdu::CreateSurface(CreateSurfacePdu {
+                surface_id: 1,
+                width: WIDTH,
+                height: HEIGHT,
+                pixel_format: SurfaceFormat::XRgb,
+            }),
+            GfxPdu::MapSurfaceToOutput(MapSurfaceToOutputPdu {
+                surface_id: 1,
+                output_origin_x: 0,
+                output_origin_y: 0,
+            }),
+        ]
+    }
+
+    fn reset(width: u16, height: u16) -> GfxPdu {
+        GfxPdu::ResetGraphics(ResetGraphicsPdu {
+            width: width.into(),
+            height: height.into(),
+            monitors: vec![],
+        })
+    }
+
+    fn fill(shade: u8, rectangle: ExclusiveRectangle) -> GfxPdu {
+        GfxPdu::SolidFill(SolidFillPdu {
+            surface_id: 1,
+            fill_pixel: Color {
+                b: shade,
+                g: 9,
+                r: 200,
+                xa: 0,
+            },
+            rectangles: vec![rectangle],
+        })
+    }
+
+    fn picture(seed: u8, areas: &[ExclusiveRectangle]) -> GfxPdu {
+        let regions: Vec<_> = areas
+            .iter()
+            .map(|area| Avc420Region::new(area.left, area.top, area.right, area.bottom, 22, 100))
+            .collect();
+        GfxPdu::WireToSurface1(WireToSurface1Pdu {
+            surface_id: 1,
+            codec_id: Codec1Type::Avc420,
+            pixel_format: SurfaceFormat::XRgb,
+            destination_rectangle: area(0, 0, WIDTH, HEIGHT),
+            bitmap_data: encode_avc420_bitmap_stream(&regions, &[0, 0, 0, 1, 0x65, seed]),
+        })
+    }
+
+    fn scroll() -> GfxPdu {
+        GfxPdu::SurfaceToSurface(SurfaceToSurfacePdu {
+            source_surface_id: 1,
+            destination_surface_id: 1,
+            source_rectangle: area(8, 40, WIDTH - 8, HEIGHT),
+            destination_points: vec![Point { x: 8, y: 13 }],
+        })
+    }
+
+    // oracle: mutant painting directly with other pixels, damage or notifications than through the image
+    #[test]
+    fn direct_painting_shows_what_the_image_would() {
+        let mut sessions = [Session::new(true), Session::new(false)];
+        let everything = area(0, 0, WIDTH, HEIGHT);
+        let quarters = [
+            area(0, 0, 240, 160),
+            area(240, 0, WIDTH, 160),
+            area(0, 160, 240, HEIGHT),
+            area(240, 160, WIDTH, HEIGHT),
+        ];
+        let frames = [
+            [setup(), vec![fill(1, area(3, 5, 100, 200))]].concat(),
+            vec![fill(2, area(90, 10, 97, 11)), fill(3, area(400, 300, WIDTH, HEIGHT))],
+            vec![picture(4, core::slice::from_ref(&everything))],
+            vec![fill(5, area(50, 50, 300, 90)), scroll()],
+            vec![picture(6, &quarters)],
+            vec![picture(7, &quarters), fill(8, area(200, 100, 280, 220))],
+            vec![reset(WIDTH - 80, HEIGHT - 40), fill(9, area(0, 0, 20, 20))],
+            vec![picture(10, &quarters)],
+        ];
+
+        for (at, pdus) in frames.iter().enumerate() {
+            let before = sessions[0].pixels();
+            let notified = sessions.each_mut().map(|session| session.process(pdus));
+            assert_eq!(notified, [true; 2], "frame {at} had no damage pending");
+            let shown = sessions.each_ref().map(Session::pixels);
+            assert!(shown[0] == shown[1], "frame {at} differs");
+            assert!(sessions[0].image.painted_directly() && !sessions[1].image.painted_directly());
+
+            let damage: Vec<_> = sessions[0].frame.lock().take_dirty_regions().collect();
+            let _ = sessions[1].frame.lock().take_dirty();
+            let resized = (before.0, before.1) != (shown[0].0, shown[0].1);
+            for at in (0..shown[0].2.len()).filter(|&at| resized || before.2[at] != shown[0].2[at]) {
+                let (x, y) = (at % usize::from(shown[0].0), at / usize::from(shown[0].0));
+                let covers = |rect: &InclusiveRectangle| {
+                    (usize::from(rect.left)..=usize::from(rect.right)).contains(&x)
+                        && (usize::from(rect.top)..=usize::from(rect.bottom)).contains(&y)
+                };
+                assert!(damage.iter().any(covers), "pixel {x}, {y} changed without damage");
+            }
+        }
+
+        // Nothing is announced twice while the host has yet to take the damage.
+        assert!(sessions[0].process(&[fill(1, area(0, 0, 9, 9))]));
+        assert!(!sessions[0].process(&[fill(2, area(30, 30, 39, 39))]));
+    }
+
+    // oracle: mutant panicking or painting out of bounds after a host replaced the frame with one of another size
+    #[test]
+    fn direct_painting_starts_over_after_the_host_replaced_the_frame() {
+        let mut frame = Framebuffer::default();
+        frame.paint((4, 3), &[]);
+        let _ = frame.replace(vec![1], NonZeroU16::MIN, NonZeroU16::MIN);
+        frame.read((4, 3), &mut |_, _| {
+            panic!("the image must not take over what the host put there")
+        });
+
+        frame.paint((4, 3), &[]);
+
+        assert_eq!((frame.width(), frame.height()), (4, 3));
+        assert_eq!(frame.pixels(), [0; 12]);
     }
 }

@@ -5807,8 +5807,9 @@ enum RdpControlFlow {
 /// Per-second session performance counters, enabled with `IRONRDP_LOG=ironrdp_perf=debug` so
 /// transports (TCP vs reliable UDP) can be compared from the log alone.
 ///
-/// `busy_pct` is PDU decoding, `convert_pct` turning decoded graphics into the host's
-/// framebuffer, and `present_pct` the host's own presenting as it reports it through
+/// `busy_pct` is PDU decoding, which includes painting graphics pipeline updates on the host's
+/// framebuffer, `convert_pct` converting everything else drawn for the host, and `present_pct`
+/// the host's own presenting as it reports it through
 /// [`Framebuffer::record_present`](crate::framebuffer::Framebuffer::record_present).
 struct PerfCounters {
     started: Instant,
@@ -6400,6 +6401,16 @@ async fn reconnect_after_resize_fallback(
     request.reconnect_with_new_size(reason)
 }
 
+/// The session's image for a new activation. Graphics pipeline updates bypass it for a host with a framebuffer.
+fn new_image(size: ironrdp_connector::DesktopSize, framebuffer: Option<&SharedFramebuffer>) -> DecodedImage {
+    let image = DecodedImage::new(PixelFormat::RgbA32, size.width, size.height);
+    let Some(framebuffer) = framebuffer else {
+        return image;
+    };
+    framebuffer.lock().invalidate();
+    image.with_direct_frame(Box::new(framebuffer.clone()))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "the active loop owns independent transport, input, clipboard, and cancellation sources"
@@ -6434,10 +6445,7 @@ async fn active_session(
     let window_support_level = connection_result.window_support_level;
     let rail_support_level = connection_result.rail_support_level;
     let drawing_orders_color_depth = connection_result.drawing_orders_color_depth;
-    let mut image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
-    if let Some(framebuffer) = framebuffer {
-        framebuffer.lock().invalidate();
-    }
+    let mut image = new_image(desktop_size, framebuffer);
     let mut desktop_update_extent = None;
     // The text input area last reported to the front end, or `None` until the first report of this
     // connection, which then also clears an area the previous connection left.
@@ -7708,13 +7716,7 @@ async fn active_session(
                             &desktop_damage_regions
                         };
                         let converting = Instant::now();
-                        let changed = framebuffer.lock().update_with_pictures(
-                            image.data(),
-                            image.pictures(),
-                            image.width(),
-                            image.height(),
-                            regions,
-                        );
+                        let changed = framebuffer.lock().update_from(&image, regions);
                         perf.account_conversion(converting.elapsed());
                         if changed
                             && !send_active_output_event(
@@ -8043,10 +8045,7 @@ async fn active_session(
                         } = connection_activation.connection_activation_state()
                         {
                             debug!(?desktop_size, "Deactivation-Reactivation Sequence completed");
-                            image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
-                            if let Some(framebuffer) = framebuffer {
-                                framebuffer.lock().invalidate();
-                            }
+                            image = new_image(desktop_size, framebuffer);
                             desktop_update_extent = None;
                             resize_queue.completed((desktop_size.width, desktop_size.height));
                             if !active_stage.reactivate(
