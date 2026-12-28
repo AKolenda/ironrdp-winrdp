@@ -242,6 +242,15 @@ impl DecodedImage {
         });
     }
 
+    /// Drops what pictures show in `area`, unconverted, because an update about to be applied covers all of it.
+    ///
+    /// An area outside the image keeps its pictures, since such an update is dropped.
+    pub(crate) fn forget_pictures(&mut self, area: &ExclusiveRectangle) {
+        if area.right <= self.width && area.bottom <= self.height {
+            self.layers.overwrite(area);
+        }
+    }
+
     /// Shows a graphics pipeline picture without converting it, unless the software pointer is drawn over it.
     pub(crate) fn show_picture(&mut self, layer: PictureLayer) -> SessionResult<Option<InclusiveRectangle>> {
         let mut changed: Option<InclusiveRectangle> = None;

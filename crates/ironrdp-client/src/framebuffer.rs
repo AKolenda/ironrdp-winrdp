@@ -257,11 +257,14 @@ impl Framebuffer {
             return false;
         }
 
+        // Showing a picture converts what is left of the previous one, so first take out every region.
+        for region in &changed {
+            self.layers.overwrite(&exclusive(region));
+        }
         for region in changed {
             let stride = usize::from(width);
             let area = exclusive(&region);
             for part in pictures.uncovered(&area) {
-                self.layers.overwrite(&part);
                 let (left, right) = (usize::from(part.left), usize::from(part.right));
                 let (top, end) = (usize::from(part.top), usize::from(part.bottom));
                 if left == 0 && right == stride {
@@ -358,6 +361,11 @@ impl SharedFramebuffer {
 
 #[cfg(test)]
 mod tests {
+    use core::any::Any;
+
+    use ironrdp_egfx::decode::{DecoderResult, Yuv420Frame};
+    use ironrdp_egfx::picture::PictureSource;
+
     use super::*;
 
     fn point(x: u16, y: u16) -> InclusiveRectangle {
@@ -417,5 +425,53 @@ mod tests {
         );
         assert!(!frame.update(&[1; 16], 2, 2, &point(3, 3)));
         assert_eq!(frame.take_dirty(), None);
+    }
+
+    struct Unread;
+
+    impl PictureSource for Unread {
+        fn width(&self) -> u16 {
+            128
+        }
+
+        fn height(&self) -> u16 {
+            128
+        }
+
+        fn read(&self) -> DecoderResult<Yuv420Frame> {
+            panic!("a replaced picture was converted");
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    // oracle: mutant showing the first area of an update converts what the previous picture showed in the others
+    #[test]
+    fn an_update_of_many_areas_leaves_the_picture_it_replaces_unread() {
+        let mut frame = Framebuffer::default();
+        let rgba = vec![0; 128 * 128 * 4];
+        let areas: Vec<_> = (0..16)
+            .map(|at| (at % 4 * 32, at / 4 * 32))
+            .map(|(left, top)| InclusiveRectangle {
+                left,
+                top,
+                right: left + 31,
+                bottom: top + 31,
+            })
+            .collect();
+
+        for _ in 0..3 {
+            let picture = SharedPicture::from_source(Box::new(Unread));
+            let mut pictures = PictureLayers::default();
+            pictures.show(
+                PictureLayer::new(picture, (0, 0), areas.iter().map(exclusive)),
+                |_, _| {},
+            );
+            frame.update_with_pictures(&rgba, &pictures, 128, 128, &areas);
+        }
+
+        assert_eq!(frame.pictures().iter().count(), 1);
     }
 }
