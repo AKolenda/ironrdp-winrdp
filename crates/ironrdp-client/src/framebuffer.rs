@@ -241,7 +241,14 @@ impl Framebuffer {
             self.stale = false;
             self.width = width;
             self.height = height;
-            self.pixels.resize(usize::from(width) * usize::from(height), 0);
+            let len = usize::from(width) * usize::from(height);
+            // Keep the allocation while a window is dragged smaller, but not a 4K one for a small window.
+            // UNTESTED: that it is freed, which only shows in the memory use of the process.
+            if len < self.pixels.capacity() / 2 {
+                self.pixels.clear();
+                self.pixels.shrink_to(len);
+            }
+            self.pixels.resize(len, 0);
             self.layers.clear();
             // The previous dirty area may lie outside the new size, and all of the frame changes anyway.
             self.dirty.clear();
