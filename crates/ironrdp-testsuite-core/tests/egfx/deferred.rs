@@ -635,10 +635,14 @@ proptest! {
             }
             let [(_, direct), (_, copied)] = &sessions.0;
             if direct.painted_directly() {
-                prop_assert!(direct.data().iter().all(|&byte| byte == 0), "the image was written to");
+                let all_zero = |bytes: &[u8]| {
+                    const ZERO: [u8; 4096] = [0; 4096];
+                    bytes.chunks(ZERO.len()).all(|chunk| chunk == &ZERO[..chunk.len()])
+                };
+                prop_assert!(all_zero(direct.data()), "the image was written to");
                 let frame = frame.0.lock().expect("frame");
                 if frame.0.is_empty() {
-                    prop_assert!(copied.data().iter().all(|&byte| byte == 0), "nothing was painted");
+                    prop_assert!(all_zero(copied.data()), "nothing was painted");
                 } else {
                     prop_assert_eq!(&frame.0, copied.data());
                 }
