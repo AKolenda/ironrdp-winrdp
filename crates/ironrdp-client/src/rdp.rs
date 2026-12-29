@@ -6739,6 +6739,11 @@ async fn active_session(
     #[cfg(feature = "rdsext")]
     let mut pending_layout = crate::rdsext::PendingLayout::default();
 
+    #[cfg(feature = "udp")]
+    let mut channel_before_tunnel = connection_result
+        .static_channels
+        .get_channel_id_by_type::<ironrdp_dvc::DrdynvcClient>();
+
     // We retain the factory to drive the Deactivation-Reactivation Sequence locally.
     let activation_factory = connection_result.activation_factory;
 
@@ -8001,6 +8006,31 @@ async fn active_session(
                             "reliable UDP tunnel is unavailable for a Soft-Sync channel"
                         )));
                     };
+                    // What the channel sent before Soft-Sync moved it must arrive first.
+                    if let Some(id) = channel_before_tunnel.take() {
+                        let Some(result) = complete_send(
+                            writer.finish_channel(id),
+                            &mut link,
+                            close_receiver,
+                            graceful_close_receiver,
+                        )
+                        .await
+                        else {
+                            return Ok(RdpControlFlow::TerminatedGracefully(
+                                GracefulDisconnectReason::UserInitiated,
+                            ));
+                        };
+                        if let Err(error) = result {
+                            return transport_lost(
+                                ironrdp_session::custom_err!("write dynamic channel data", error),
+                                &mut reader,
+                                &mut active_stage,
+                                &mut image,
+                                close_receiver,
+                            )
+                            .await;
+                        }
+                    }
                     for message in messages {
                         let payload = message
                             .encode_unframed_pdu()
@@ -8878,6 +8908,31 @@ async fn active_session(
                                     "reliable UDP tunnel is unavailable for a Soft-Sync channel"
                                 )));
                             };
+                            // What the channel sent before Soft-Sync moved it must arrive first.
+                            if let Some(id) = channel_before_tunnel.take() {
+                                let Some(result) = complete_send(
+                                    writer.finish_channel(id),
+                                    &mut link,
+                                    close_receiver,
+                                    graceful_close_receiver,
+                                )
+                                .await
+                                else {
+                                    return Ok(RdpControlFlow::TerminatedGracefully(
+                                        GracefulDisconnectReason::UserInitiated,
+                                    ));
+                                };
+                                if let Err(error) = result {
+                                    return transport_lost(
+                                        ironrdp_session::custom_err!("write dynamic channel data", error),
+                                        &mut reader,
+                                        &mut active_stage,
+                                        &mut image,
+                                        close_receiver,
+                                    )
+                                    .await;
+                                }
+                            }
                             for message in messages {
                                 let payload = message
                                     .encode_unframed_pdu()

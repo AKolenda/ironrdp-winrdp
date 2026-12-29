@@ -97,6 +97,16 @@ where
         Ok(())
     }
 
+    /// Sends everything queued for the channel `id`. Other channels keep taking turns meanwhile.
+    ///
+    /// This method is cancellation safe, as [`Self::send_bulk`] is.
+    pub(crate) async fn finish_channel(&mut self, id: u16) -> io::Result<()> {
+        while self.bulk.iter().any(|channel| channel.id == id) {
+            self.send_bulk().await?;
+        }
+        self.framed.get_inner_mut().0.flush().await
+    }
+
     /// Whether [`Self::send_bulk`] has something to do.
     pub(crate) fn has_bulk(&self) -> bool {
         self.needs_flush || !self.bulk.is_empty()
@@ -160,5 +170,67 @@ where
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ironrdp_core::encode_vec;
+    use tokio::io::AsyncReadExt as _;
+
+    use super::*;
+
+    /// A frame of `len` bytes of user data for `channel_id`, split into PDUs as virtual channel data is.
+    fn frame(channel_id: u16, len: usize) -> Vec<u8> {
+        vec![0; len]
+            .chunks(1600)
+            .flat_map(|chunk| {
+                encode_vec(&X224(SendDataRequest {
+                    initiator_id: 1001,
+                    channel_id,
+                    user_data: chunk.into(),
+                }))
+                .expect("encodes")
+            })
+            .collect()
+    }
+
+    // oracle: spec MS-RDPEDYC section 3.1.5.3.2 (once a channel moves to a tunnel, its data on the static channel must
+    // have been sent before)
+    #[tokio::test]
+    async fn finishing_a_channel_sends_all_it_had_queued() {
+        const MOVING: u16 = 1004;
+        const OTHER: u16 = 1005;
+
+        let (client, mut server) = tokio::io::duplex(1024);
+        let mut writer = SessionWriter::new(TokioFramed::new(client), true);
+        let moving = frame(MOVING, 100 * 1024);
+        writer.send(frame(OTHER, 1024 * 1024)).await.expect("queued");
+        writer.send(moving.clone()).await.expect("queued");
+        writer.send(frame(MOVING, 10)).await.expect("queued behind the first");
+        let expected = moving.len() + frame(MOVING, 10).len();
+
+        let received = tokio::spawn(async move {
+            let mut received = Vec::new();
+            server.read_to_end(&mut received).await.expect("reads");
+            received
+        });
+        writer.finish_channel(MOVING).await.expect("sent");
+        assert!(writer.has_bulk(), "the other channel is not waited for");
+        drop(writer);
+
+        let received = received.await.expect("the server");
+        let mut rest = received.as_slice();
+        let mut moved = 0;
+        while let Ok(Some(pdu)) = ironrdp_pdu::find_size(rest)
+            && pdu.length <= rest.len()
+        {
+            let (pdu, tail) = rest.split_at(pdu.length);
+            if decode::<X224<SendDataRequest<'_>>>(pdu).expect("a PDU").0.channel_id == MOVING {
+                moved += pdu.len();
+            }
+            rest = tail;
+        }
+        assert_eq!(moved, expected);
     }
 }
