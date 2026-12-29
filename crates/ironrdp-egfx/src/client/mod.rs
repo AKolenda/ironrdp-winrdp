@@ -867,6 +867,11 @@ impl GraphicsPipelineClient {
         self.pending_output_reset.take()
     }
 
+    /// The width and height of the graphics output, zero until the server sent `ResetGraphics`.
+    pub fn output_size(&self) -> (u16, u16) {
+        self.compositor.output_size()
+    }
+
     /// Whether H.264 pictures submitted to an asynchronous decoder are still pending.
     ///
     /// While they are, the commands that follow them are held back, and so are the

@@ -95,6 +95,7 @@ use ironrdp_rdpewa_native::{WindowsRdpewaBackend, WindowsRdpewaSessionState};
 
 use crate::config::{Config, RDCleanPathConfig, Transport};
 use crate::framebuffer::SharedFramebuffer;
+use crate::graphics_thread::{GraphicsThread, GraphicsUpdates};
 use crate::rail::{RailClient, RailControlEvent, RailEvent, RailInputEvent, RailSvcMessages};
 use crate::session_writer::SessionWriter;
 use crate::tcp::{DeadLink, connect_tcp};
@@ -1982,6 +1983,12 @@ impl RdpClient {
                     .session_status
                     .set_auto_reconnect_cookie_available(false);
             }
+            // The software pointer is drawn on the session's image, so graphics are too.
+            self.config.graphics_thread = self
+                .framebuffer
+                .clone()
+                .filter(|_| !self.config.connector.pointer_software_rendering)
+                .map(GraphicsThread::new);
             // Only a transport-loss retry may attach the session-bound ARC cookie. Display
             // fallback reconnects establish a new desktop session and must not reuse it.
             let reconnect_cookie = (reconnect_attempt != 0)
@@ -2252,6 +2259,7 @@ impl RdpClient {
                 self.config.rail_initial_execute.clone(),
                 &self.output_event_sender,
                 self.framebuffer.as_ref(),
+                self.config.graphics_thread.as_ref(),
                 self.desktop_update_enabled,
                 self.resize_fallback,
                 &mut self.input_event_receiver,
@@ -3635,32 +3643,36 @@ fn build_connector(
             config.channels.max_touch_contacts,
             CsReadyFlags::ENABLE_MULTIPEN_INJECTION,
             RdpInputProtocolVersion::V300,
-        ))
-        .with_dynamic_channel({
-            let handler = NativeGraphics {
-                avc: h264_decoder.is_some(),
-            };
-            let mut egfx = GraphicsPipelineClient::new(Box::new(handler), h264_decoder);
-            egfx = egfx.with_deferred_pictures(config.deferred_pictures);
-            #[cfg(feature = "parallel-graphics")]
-            if config.parallel_graphics_enabled() {
-                egfx = egfx.with_progressive_tile_executor(Box::new(crate::progressive::TileWorkers));
+        ));
+    let egfx = {
+        let handler = NativeGraphics {
+            avc: h264_decoder.is_some(),
+        };
+        let mut egfx = GraphicsPipelineClient::new(Box::new(handler), h264_decoder);
+        egfx = egfx.with_deferred_pictures(config.deferred_pictures);
+        #[cfg(feature = "parallel-graphics")]
+        if config.parallel_graphics_enabled() {
+            egfx = egfx.with_progressive_tile_executor(Box::new(crate::progressive::TileWorkers));
+        }
+        #[cfg(feature = "dsgfx")]
+        {
+            egfx = egfx.with_extended_capabilities(config.extensions.egfx_extended_capabilities.clone());
+        }
+        if let Some(decoders) = h264_decoders.cloned() {
+            egfx = egfx.with_h264_decoder_factory(Box::new(move || decoders.create()));
+        }
+        match &config.channels.egfx_persistent_cache {
+            Some(path) => {
+                debug!(path = %path.display(), "Using a persistent graphics cache");
+                egfx.with_persistent_cache(Box::new(crate::egfx_cache::FilePersistentCache::new(path)))
             }
-            #[cfg(feature = "dsgfx")]
-            {
-                egfx = egfx.with_extended_capabilities(config.extensions.egfx_extended_capabilities.clone());
-            }
-            if let Some(decoders) = h264_decoders.cloned() {
-                egfx = egfx.with_h264_decoder_factory(Box::new(move || decoders.create()));
-            }
-            match &config.channels.egfx_persistent_cache {
-                Some(path) => {
-                    debug!(path = %path.display(), "Using a persistent graphics cache");
-                    egfx.with_persistent_cache(Box::new(crate::egfx_cache::FilePersistentCache::new(path)))
-                }
-                None => egfx,
-            }
-        });
+            None => egfx,
+        }
+    };
+    drdynvc = match &config.graphics_thread {
+        Some(thread) => drdynvc.with_dynamic_channel(thread.channel(egfx)),
+        None => drdynvc.with_dynamic_channel(egfx),
+    };
 
     if config.channels.mouse_cursor {
         drdynvc = drdynvc.with_dynamic_channel(ironrdp_rdpemsc::MouseCursorClient::new());
@@ -6009,8 +6021,9 @@ enum RdpControlFlow {
 /// Per-second session performance counters, enabled with `IRONRDP_LOG=ironrdp_perf=debug` so
 /// transports (TCP vs reliable UDP) can be compared from the log alone.
 ///
-/// `busy_pct` is PDU decoding, `convert_pct` turning decoded graphics into the host's
-/// framebuffer, and `present_pct` the host's own presenting as it reports it through
+/// `busy_pct` is PDU decoding, which includes painting graphics pipeline updates on the host's
+/// framebuffer, `convert_pct` converting everything else drawn for the host, and `present_pct`
+/// the host's own presenting as it reports it through
 /// [`Framebuffer::record_present`](crate::framebuffer::Framebuffer::record_present).
 struct PerfCounters {
     started: Instant,
@@ -6059,16 +6072,26 @@ impl PerfCounters {
         clippy::as_conversions,
         reason = "u64-to-f64 loses precision only above 2^53 bytes, acceptable for a log line"
     )]
-    fn report_if_due(&mut self, active_stage: &ActiveStage, framebuffer: Option<&SharedFramebuffer>) {
+    fn report_if_due(
+        &mut self,
+        active_stage: &ActiveStage,
+        framebuffer: Option<&SharedFramebuffer>,
+        graphics: Option<&GraphicsThread>,
+    ) {
         let elapsed = self.last_report.elapsed();
         if elapsed < Duration::from_secs(1) {
             return;
         }
-        let present = framebuffer.map_or(Duration::ZERO, |framebuffer| framebuffer.lock().take_present_time());
-        let frames_decoded = active_stage
-            .get_dvc::<GraphicsPipelineClient>()
-            .map(|gfx| gfx.processor().total_frames_decoded())
-            .unwrap_or(0);
+        let present = framebuffer.map_or(Duration::ZERO, SharedFramebuffer::take_present_time);
+        let frames_decoded = match graphics {
+            Some(graphics) => {
+                self.account_graphics(graphics.take_busy_time());
+                graphics.frames_decoded()
+            }
+            None => active_stage
+                .get_dvc::<GraphicsPipelineClient>()
+                .map_or(0, |gfx| gfx.processor().total_frames_decoded()),
+        };
         let frames = self.count_frames(frames_decoded);
         let secs = elapsed.as_secs_f64();
         let bytes = self.tcp_bytes + self.udp_bytes;
@@ -6100,6 +6123,11 @@ impl PerfCounters {
         self.busy = Duration::ZERO;
         self.convert = Duration::ZERO;
         self.last_report = Instant::now();
+    }
+
+    fn account_graphics(&mut self, busy: Duration) {
+        self.busy += busy;
+        self.busy_total += busy;
     }
 
     fn account_conversion(&mut self, elapsed: Duration) {
@@ -6177,6 +6205,22 @@ impl ActiveSessionIteration {
     /// An iteration sending a static channel protocol's messages on the transport carrying it.
     fn channel(outgoing: Option<crate::svc_transport::Outgoing>) -> Self {
         Self::outputs(Vec::new()).with_channel(outgoing)
+    }
+
+    /// Adds what the graphics thread did, ahead of the outputs so far, and returns the part without outputs.
+    ///
+    /// A reset replaces `image`, which `graphics` then paints for.
+    fn add_graphics(&mut self, graphics: &GraphicsThread, image: &mut DecodedImage) -> SessionResult<GraphicsUpdates> {
+        let mut updates = graphics.take_updates()?;
+        if let Some((width, height)) = updates.reset {
+            *image = graphics.new_image(width, height);
+        }
+        self.more_dvc_batches.append(&mut updates.replies);
+        if !updates.window_updates.is_empty() {
+            let windows = core::mem::take(&mut updates.window_updates);
+            self.outputs.insert(0, ActiveStageOutput::WindowSurfaceUpdates(windows));
+        }
+        Ok(updates)
     }
 
     fn with_channel(mut self, outgoing: Option<crate::svc_transport::Outgoing>) -> Self {
@@ -6599,6 +6643,23 @@ async fn reconnect_after_resize_fallback(
     request.reconnect_with_new_size(reason)
 }
 
+/// The session's image for a new activation. Graphics pipeline updates bypass it for a host with a framebuffer.
+fn new_image(
+    size: ironrdp_connector::DesktopSize,
+    framebuffer: Option<&SharedFramebuffer>,
+    graphics: Option<&GraphicsThread>,
+) -> DecodedImage {
+    if let Some(framebuffer) = framebuffer {
+        framebuffer.lock().invalidate();
+    }
+    match (graphics, framebuffer) {
+        (Some(graphics), _) => graphics.new_image(size.width, size.height),
+        (None, Some(framebuffer)) => DecodedImage::new(PixelFormat::RgbA32, size.width, size.height)
+            .with_direct_frame(Box::new(framebuffer.clone())),
+        (None, None) => DecodedImage::new(PixelFormat::RgbA32, size.width, size.height),
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "the active loop owns independent transport, input, clipboard, and cancellation sources"
@@ -6612,6 +6673,7 @@ async fn active_session(
     initial_rail_execute: Option<ExecutePdu>,
     output_event_sender: &crate::output_channel::OutputEventSender,
     framebuffer: Option<&SharedFramebuffer>,
+    graphics: Option<&GraphicsThread>,
     desktop_update_enabled: bool,
     resize_fallback: ResizeFallback,
     input_event_receiver: &mut mpsc::Receiver<RdpInputEvent>,
@@ -6636,10 +6698,7 @@ async fn active_session(
     let window_support_level = connection_result.window_support_level;
     let rail_support_level = connection_result.rail_support_level;
     let drawing_orders_color_depth = connection_result.drawing_orders_color_depth;
-    let mut image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
-    if let Some(framebuffer) = framebuffer {
-        framebuffer.lock().invalidate();
-    }
+    let mut image = new_image(desktop_size, framebuffer, graphics);
     let mut desktop_update_extent = None;
     // The text input area last reported to the front end, or `None` until the first report of this
     // connection, which then also clears an area the previous connection left.
@@ -6846,26 +6905,44 @@ async fn active_session(
                 core::future::pending::<core::convert::Infallible>().await
             }
         };
-        let buffered_udp_iteration = if initial_outputs.is_none() && active_stage.reliable_udp_dvc_tunnel_in_use() {
-            match pending_udp_payload.take() {
-                Some(payload) => {
-                    let processing_started = Instant::now();
-                    let processed =
-                        active_stage.process_dvc_tunnel(&mut image, SoftSyncTunnelType::RELIABLE_UDP, &payload)?;
-                    perf.account_udp(payload.len(), processing_started.elapsed());
-                    Some(ActiveSessionIteration::tunnel(
-                        SoftSyncTunnelType::RELIABLE_UDP,
-                        processed,
-                    ))
+        // Whether the iteration has outputs of the server, rather than of the user's input.
+        let mut from_server = false;
+        let mut graphics_updates = GraphicsUpdates::default();
+        // The graphics thread painted before the image came into use, and the next graphics go to the image.
+        let overdue_graphics = graphics.filter(|graphics| graphics.overdue());
+        let has_room = graphics.is_none_or(GraphicsThread::has_room);
+        if !has_room {
+            // The client stopped reading, so the server has not fallen silent.
+            last_heard = tokio::time::Instant::now();
+        }
+        let buffered_udp_iteration =
+            if overdue_graphics.is_none() && initial_outputs.is_none() && active_stage.reliable_udp_dvc_tunnel_in_use()
+            {
+                match pending_udp_payload.take() {
+                    Some(payload) => {
+                        let processing_started = Instant::now();
+                        let processed =
+                            active_stage.process_dvc_tunnel(&mut image, SoftSyncTunnelType::RELIABLE_UDP, &payload)?;
+                        perf.account_udp(payload.len(), processing_started.elapsed());
+                        from_server = true;
+                        Some(ActiveSessionIteration::tunnel(
+                            SoftSyncTunnelType::RELIABLE_UDP,
+                            processed,
+                        ))
+                    }
+                    None => None,
                 }
-                None => None,
-            }
-        } else {
-            None
-        };
+            } else {
+                None
+            };
         let mut iteration = if let Some(outputs) = initial_outputs.take() {
             ActiveSessionIteration::outputs(outputs)
         } else if let Some(iteration) = buffered_udp_iteration {
+            iteration
+        } else if let Some(graphics) = overdue_graphics {
+            let mut iteration = ActiveSessionIteration::outputs(Vec::new());
+            graphics_updates = iteration.add_graphics(graphics, &mut image)?;
+            from_server = true;
             iteration
         } else {
             #[cfg(feature = "udp")]
@@ -6905,7 +6982,7 @@ async fn active_session(
                         ActiveSessionIteration::outputs(Vec::new())
                     }
                 }
-                frame = reader.read_pdu(), if !defer_read => {
+                frame = reader.read_pdu(), if !defer_read && has_room => {
                     let (action, payload) = match frame {
                         Ok(frame) => frame,
                         // A server may acknowledge the shutdown request by closing the transport
@@ -6937,6 +7014,7 @@ async fn active_session(
                     let mut outputs =
                         active_stage.process(&mut image, action, &payload, reader.last_read_at())?;
                     perf.account_tcp(payload.len(), processing_started.elapsed());
+                    from_server = true;
                     #[cfg(feature = "rdpdr")]
                     let rdpdr_deferred = poll_deferred_rdpdr_output(&mut active_stage)?;
                     #[cfg(not(feature = "rdpdr"))]
@@ -6960,32 +7038,6 @@ async fn active_session(
                             }
                             *reconnect_attempt = 0;
                         }
-                    }
-                    if *reconnect_attempt != 0
-                        && outputs.iter().any(|output| {
-                            matches!(
-                                output,
-                                ActiveStageOutput::SaveSessionInfo { .. }
-                                    | ActiveStageOutput::GraphicsUpdate(_)
-                                    | ActiveStageOutput::PointerDefault
-                                    | ActiveStageOutput::PointerHidden
-                                    | ActiveStageOutput::PointerPosition { .. }
-                                    | ActiveStageOutput::PointerBitmap(_)
-                            )
-                        })
-                    {
-                        if !send_active_output_event(
-                            output_event_sender,
-                            RdpOutputEvent::AutoReconnected,
-                            close_receiver,
-                        )
-                        .await?
-                        {
-                            return Ok(RdpControlFlow::TerminatedGracefully(
-                                GracefulDisconnectReason::UserInitiated,
-                            ));
-                        }
-                        *reconnect_attempt = 0;
                     }
                     if active_stage.take_bitmap_recovery_request() && !output_suppressed {
                         let redraw_frames = active_stage.request_full_redraw(
@@ -7013,7 +7065,7 @@ async fn active_session(
                     {
                         core::future::pending::<Option<Vec<u8>>>().await
                     }
-                }, if !defer_read => {
+                }, if !defer_read && has_room => {
                     last_heard = tokio::time::Instant::now();
                     match udp_payload {
                     None => {
@@ -7048,6 +7100,7 @@ async fn active_session(
                                 &payload,
                             )?;
                             perf.account_udp(payload.len(), processing_started.elapsed());
+                            from_server = true;
                             ActiveSessionIteration::tunnel(SoftSyncTunnelType::RELIABLE_UDP, processed)
                         } else {
                             // The server can send on UDP immediately after its Soft-Sync request,
@@ -7085,6 +7138,19 @@ async fn active_session(
                     }
                     #[cfg(not(feature = "udp"))]
                     match udp_setup {}
+                }
+                () = async {
+                    match graphics {
+                        Some(graphics) => graphics.changed(has_room).await,
+                        None => core::future::pending().await,
+                    }
+                } => {
+                    let mut iteration = ActiveSessionIteration::outputs(Vec::new());
+                    if let Some(graphics) = graphics {
+                        graphics_updates = iteration.add_graphics(graphics, &mut image)?;
+                        from_server = true;
+                    }
+                    iteration
                 }
                 sent = writer.send_bulk(), if writer.has_bulk() && !defer_read && !graceful_shutdown_sent => {
                     if let Err(error) = sent {
@@ -7701,7 +7767,46 @@ async fn active_session(
             }
         };
 
-        perf.report_if_due(&active_stage, framebuffer);
+        if let Some(graphics) = graphics {
+            let compositing = Instant::now();
+            if let Some(composited) = graphics.composite_inline(&mut image)? {
+                active_stage.push_composited_graphics(&image, composited, &mut iteration.outputs);
+                perf.account_graphics(compositing.elapsed());
+            }
+            // What the server sent before it deactivated the session belongs to the image about to be replaced.
+            if iteration
+                .outputs
+                .iter()
+                .any(|output| matches!(output, ActiveStageOutput::DeactivateAll))
+            {
+                graphics.settle();
+                graphics_updates = iteration.add_graphics(graphics, &mut image)?;
+            }
+        }
+
+        if from_server
+            && *reconnect_attempt != 0
+            && (graphics_updates.painted
+                || iteration.outputs.iter().any(|output| {
+                    matches!(
+                        output,
+                        ActiveStageOutput::SaveSessionInfo { .. }
+                            | ActiveStageOutput::GraphicsUpdate(_)
+                            | ActiveStageOutput::PointerDefault
+                            | ActiveStageOutput::PointerHidden
+                            | ActiveStageOutput::PointerPosition { .. }
+                            | ActiveStageOutput::PointerBitmap(_)
+                    )
+                }))
+        {
+            if !send_active_output_event(output_event_sender, RdpOutputEvent::AutoReconnected, close_receiver).await? {
+                return Ok(RdpControlFlow::TerminatedGracefully(
+                    GracefulDisconnectReason::UserInitiated,
+                ));
+            }
+            *reconnect_attempt = 0;
+        }
+        perf.report_if_due(&active_stage, framebuffer, graphics);
         #[cfg(feature = "telemetry")]
         {
             // The report waits for an iteration without another dynamic channel batch.
@@ -7900,7 +8005,7 @@ async fn active_session(
             }
         }
 
-        if let Some((width, height)) = active_stage.take_graphics_output_reset() {
+        if let Some((width, height)) = active_stage.take_graphics_output_reset().or(graphics_updates.reset) {
             // MS-RDPEDISP 1.3: graphics-pipeline sessions reset surfaces instead of reactivating.
             if resize_queue.completed((width, height)) {
                 debug!(width, height, "Graphics pipeline output reset completed the resize");
@@ -7924,6 +8029,15 @@ async fn active_session(
                 let frame = active_stage.process_svc_processor_messages(messages)?;
                 iteration.outputs.push(ActiveStageOutput::ResponseFrame(frame));
             }
+        }
+
+        if graphics_updates.notify
+            && !send_active_output_event(output_event_sender, RdpOutputEvent::FramebufferUpdated, close_receiver)
+                .await?
+        {
+            return Ok(RdpControlFlow::TerminatedGracefully(
+                GracefulDisconnectReason::UserInitiated,
+            ));
         }
 
         let mut desktop_damage_regions = active_stage.take_damage_regions();
@@ -7971,13 +8085,7 @@ async fn active_session(
                             &desktop_damage_regions
                         };
                         let converting = Instant::now();
-                        let changed = framebuffer.lock().update_with_pictures(
-                            image.data(),
-                            image.pictures(),
-                            image.width(),
-                            image.height(),
-                            regions,
-                        );
+                        let changed = framebuffer.lock().update_from(&image, regions);
                         perf.account_conversion(converting.elapsed());
                         if changed
                             && !send_active_output_event(
@@ -8305,10 +8413,7 @@ async fn active_session(
                         } = connection_activation.connection_activation_state()
                         {
                             debug!(?desktop_size, "Deactivation-Reactivation Sequence completed");
-                            image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
-                            if let Some(framebuffer) = framebuffer {
-                                framebuffer.lock().invalidate();
-                            }
+                            image = new_image(desktop_size, framebuffer, graphics);
                             desktop_update_extent = None;
                             resize_queue.completed((desktop_size.width, desktop_size.height));
                             if !active_stage.reactivate(
@@ -8991,6 +9096,7 @@ pub async fn __test_active_session(
         None,
         None,
         &output,
+        None,
         None,
         false,
         ResizeFallback::default(),

@@ -19,6 +19,8 @@ use ironrdp_rdpet::pdu::TelemetryPdu;
 use ironrdp_session::ActiveStage;
 use tracing::{debug, warn};
 
+use crate::graphics_thread::GraphicsChannel;
+
 /// Channel state left by one session loop iteration.
 #[derive(Debug, Clone, Copy)]
 pub struct Observation {
@@ -35,10 +37,18 @@ impl Observation {
     // UNTESTED: a capabilities confirmation counts even when its capability set does not parse.
     // The graphics pipeline still becomes active then, so `is_active` is the signal, not `negotiated_capabilities`.
     pub fn of(active_stage: &ActiveStage) -> Self {
-        let graphics = active_stage.get_dvc::<GraphicsPipelineClient>();
+        // The pipeline runs on the session loop or on a thread of its own.
+        let graphics_active = active_stage
+            .get_dvc::<GraphicsPipelineClient>()
+            .map(|graphics| graphics.processor().is_active())
+            .or_else(|| {
+                active_stage
+                    .get_dvc::<GraphicsChannel>()
+                    .map(|graphics| graphics.processor().is_active())
+            });
         Self {
-            graphics_channel_open: graphics.is_some(),
-            graphics_active: graphics.is_some_and(|graphics| graphics.processor().is_active()),
+            graphics_channel_open: graphics_active.is_some(),
+            graphics_active: graphics_active.unwrap_or_default(),
             telemetry_channel_open: active_stage.get_dvc::<TelemetryClient>().is_some(),
         }
     }

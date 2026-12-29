@@ -6236,6 +6236,8 @@ struct UdpSetupSession {
     input: ironrdp_client::rdp::RdpInputSender,
     output: ironrdp_client::output_channel::OutputEventReceiver,
     client: tokio::task::JoinHandle<()>,
+    /// The client decodes graphics on a thread of its own and paints them here.
+    framebuffer: ironrdp_client::framebuffer::SharedFramebuffer,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -6277,10 +6279,16 @@ impl UdpSetupSession {
 
     /// Resizes the server's graphics output, which the client reports as its new desktop size.
     fn reset_graphics(&self, width: u16, height: u16) {
+        self.send_graphics(|gfx| {
+            gfx.resize(width, height);
+        });
+    }
+
+    fn send_graphics(&self, queue: impl FnOnce(&mut ironrdp_egfx::server::GraphicsPipelineServer)) {
         let messages = {
             let handle = Arc::clone(&self.pipelines.lock().unwrap()[0]);
             let mut gfx = handle.lock().unwrap();
-            gfx.resize(width, height);
+            queue(&mut gfx);
             ironrdp_dvc::encode_dvc_messages(
                 gfx.channel_id().unwrap(),
                 gfx.drain_output(),
@@ -6293,6 +6301,32 @@ impl UdpSetupSession {
                 messages,
             }))
             .unwrap();
+    }
+
+    fn frames_in_flight(&self) -> u32 {
+        self.pipelines.lock().unwrap()[0].lock().unwrap().frames_in_flight()
+    }
+
+    /// Passes datagrams between the client and the server from now on, until the returned task is aborted.
+    async fn open_udp_path(&mut self) -> tokio::task::JoinHandle<()> {
+        let client_address = self.udp_attempt().await;
+        let unused = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let (udp, udp_server) = (core::mem::replace(&mut self.udp, unused), self.udp_server);
+        tokio::task::spawn_local(async move {
+            let upstream = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            upstream.connect(udp_server).await.unwrap();
+            let (mut from_client, mut from_server) = ([0; 2048], [0; 2048]);
+            loop {
+                tokio::select! {
+                    Ok((length, _)) = udp.recv_from(&mut from_client) => {
+                        let _ = upstream.send(&from_client[..length]).await;
+                    }
+                    Ok(length) = upstream.recv(&mut from_server) => {
+                        let _ = udp.send_to(&from_server[..length], client_address).await;
+                    }
+                }
+            }
+        })
     }
 
     async fn graphics_ready(&self) {
@@ -6431,7 +6465,8 @@ where
             .build()
             .unwrap();
         let (output_tx, output) = ironrdp_client::output_channel::output_channel(64);
-        let client = RdpClient::new(config, output_tx);
+        let framebuffer = ironrdp_client::framebuffer::SharedFramebuffer::new();
+        let client = RdpClient::new(config, output_tx).with_shared_framebuffer(framebuffer.clone());
         let input = client.input_sender();
         let client = tokio::task::spawn_local(client.run());
         tokio::time::timeout(
@@ -6446,6 +6481,7 @@ where
                 input: input.clone(),
                 output,
                 client,
+                framebuffer,
             }),
         )
         .await
@@ -6509,6 +6545,7 @@ async fn a_multitransport_request_during_the_session_does_not_freeze_it() {
 }
 
 /// Graphics that started on TCP move to a tunnel that comes up during the session.
+/// The session ends when that tunnel breaks, whatever the graphics thread is doing.
 // oracle: spec MS-RDPEDYC §3.1.5.3 (Soft-Sync follows a successful Initiate Multitransport Response)
 #[tokio::test]
 async fn graphics_move_to_a_udp_tunnel_that_comes_up_during_the_session() {
@@ -6519,25 +6556,7 @@ async fn graphics_move_to_a_udp_tunnel_that_comes_up_during_the_session() {
         session.reset_graphics(1200, 800);
         assert!(!session.desktop_size((1200, 800)).await);
 
-        // The path opens: pass datagrams between the client and the server from now on.
-        let client_address = session.udp_attempt().await;
-        let (udp, udp_server) = (session.udp, session.udp_server);
-        let relay = tokio::task::spawn_local(async move {
-            let upstream = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-            upstream.connect(udp_server).await.unwrap();
-            let (mut from_client, mut from_server) = ([0; 2048], [0; 2048]);
-            loop {
-                tokio::select! {
-                    Ok((length, _)) = udp.recv_from(&mut from_client) => {
-                        let _ = upstream.send(&from_client[..length]).await;
-                    }
-                    Ok(length) = upstream.recv(&mut from_server) => {
-                        let _ = udp.send_to(&from_server[..length], client_address).await;
-                    }
-                }
-            }
-        });
-        session.udp = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let relay = session.open_udp_path().await;
         assert_eq!(
             session.client_pdus.recv().await,
             Some(ClientPdu::MultitransportResponse(
@@ -6554,9 +6573,36 @@ async fn graphics_move_to_a_udp_tunnel_that_comes_up_during_the_session() {
                 break;
             }
         }
-        session.reset_graphics(1600, 900);
+        session.send_graphics(|gfx| fill_desktop(gfx, (1600, 900), 0..20));
         session.desktop_size((1600, 900)).await;
+        while !shows(&session.framebuffer, (1600, 900), 19) || session.frames_in_flight() != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // The path breaks while the frames that arrived wait for a host that is presenting.
+        let (locked, is_locked) = oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let framebuffer = session.framebuffer.clone();
+        let holder = std::thread::spawn(move || {
+            let _held = framebuffer.lock();
+            locked.send(()).unwrap();
+            released.recv().unwrap();
+        });
+        is_locked.await.unwrap();
+        session.send_graphics(|gfx| fill_desktop(gfx, (1280, 720), 0..20));
+        tokio::time::sleep(Duration::from_millis(200)).await;
         relay.abort();
+        session.press_key();
+        assert_eq!(session.client_pdus.recv().await, Some(ClientPdu::Input));
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        loop {
+            if let ironrdp_client::rdp::RdpOutputEvent::Terminated(result) = session.output.recv().await.unwrap() {
+                assert!(result.is_err(), "the tunnel closed");
+                break;
+            }
+        }
+        session.client.await.unwrap();
     })
     .await;
 }
@@ -6915,23 +6961,137 @@ async fn monitor_layout_survives_activation_and_live_display_changes() {
     .expect("monitor changes reached the display");
 }
 
+/// Resets the graphics output, and fills a surface covering it with each of `shades` in turn.
+fn fill_desktop(
+    gfx: &mut ironrdp_egfx::server::GraphicsPipelineServer,
+    (width, height): (u16, u16),
+    shades: core::ops::Range<u8>,
+) {
+    use ironrdp_egfx::pdu::Color;
+    use ironrdp_pdu::geometry::ExclusiveRectangle;
+
+    gfx.resize(width, height);
+    let surface = gfx.create_surface(width, height).unwrap();
+    assert!(gfx.map_surface_to_output(surface, 0, 0));
+    for shade in shades {
+        let everything = ExclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
+        let color = Color {
+            b: shade,
+            g: 2,
+            r: 3,
+            xa: 0,
+        };
+        gfx.try_send_solid_fill(surface, color, vec![everything], 0).unwrap();
+    }
+}
+
+/// Whether all of `frame` has the last color of [`fill_desktop`].
+fn shows(frame: &ironrdp_client::framebuffer::SharedFramebuffer, size: (u16, u16), shade: u8) -> bool {
+    let mut frame = frame.lock();
+    let _ = frame.take_dirty();
+    (frame.width(), frame.height()) == size
+        && frame
+            .pixels()
+            .iter()
+            .all(|&pixel| pixel == 0x0003_0200 | u32::from(shade))
+}
+
 /// An `ironrdp-client` session with RDPGFX and Display Control against a server whose
 /// graphics pipeline the test drives.
 struct GfxResizeSession {
     pipelines: Arc<StdMutex<Vec<ironrdp_server::GfxServerHandle>>>,
     events: UnboundedSender<ServerEvent>,
     layouts: UnboundedReceiver<DisplayControlMonitorLayout>,
+    display: UnboundedSender<DisplayUpdate>,
+    /// The scan codes of the keys pressed.
+    keys: UnboundedReceiver<u8>,
     input: ironrdp_client::rdp::RdpInputSender,
     output: ironrdp_client::output_channel::OutputEventReceiver,
 }
 
+struct KeyRecorder(UnboundedSender<u8>);
+
+impl RdpServerInputHandler for KeyRecorder {
+    fn keyboard(&mut self, event: KeyboardEvent) {
+        if let KeyboardEvent::Pressed { code, .. } = event {
+            let _ = self.0.send(code);
+        }
+    }
+
+    fn mouse(&mut self, _: MouseEvent) {}
+}
+
 impl GfxResizeSession {
+    /// Sends what `queue` adds to the graphics pipeline, and returns its result.
+    fn send_graphics<R>(&self, queue: impl FnOnce(&mut ironrdp_egfx::server::GraphicsPipelineServer) -> R) -> R {
+        let handle = Arc::clone(self.pipelines.lock().unwrap().last().unwrap());
+        let mut gfx = handle.lock().unwrap();
+        let result = queue(&mut gfx);
+        let messages = ironrdp_dvc::encode_dvc_messages(
+            gfx.channel_id().unwrap(),
+            gfx.drain_output(),
+            ironrdp_svc::ChannelFlags::empty(),
+        )
+        .unwrap();
+        self.events
+            .send(ServerEvent::Egfx(ironrdp_server::EgfxServerMessage::SendMessages {
+                messages,
+            }))
+            .unwrap();
+        result
+    }
+
+    fn fill_desktop(&self, size: (u16, u16), shades: core::ops::Range<u8>) {
+        self.send_graphics(|gfx| fill_desktop(gfx, size, shades));
+    }
+
+    /// Waits until `frame` shows only `shade` in a new desktop size, and the client acknowledged every frame.
+    async fn wait_for_desktop(
+        &mut self,
+        frame: &ironrdp_client::framebuffer::SharedFramebuffer,
+        expected: (u16, u16),
+        shade: u8,
+    ) {
+        use ironrdp_client::rdp::RdpOutputEvent;
+
+        let mut resized = false;
+        loop {
+            match self.output.recv().await.expect("client remains connected") {
+                RdpOutputEvent::DesktopSize(size) => resized |= (size.width, size.height) == expected,
+                RdpOutputEvent::FramebufferUpdated => {
+                    if shows(frame, expected, shade) {
+                        assert!(resized, "the new size comes before what is shown in it");
+                        break;
+                    }
+                }
+                event => assert!(
+                    !matches!(event, RdpOutputEvent::Terminated(_)),
+                    "unexpected termination: {event:?}"
+                ),
+            }
+        }
+        let handle = Arc::clone(self.pipelines.lock().unwrap().last().unwrap());
+        while handle.lock().unwrap().frames_in_flight() != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     async fn wait_for_graphics(&self) {
+        self.wait_for_connection(1).await;
+    }
+
+    /// Waits until the graphics pipeline of the `count`th connection is ready.
+    async fn wait_for_connection(&self, count: usize) {
         while !self
             .pipelines
             .lock()
             .unwrap()
-            .first()
+            .get(count - 1)
             .is_some_and(|p| p.lock().unwrap().is_ready())
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -6950,8 +7110,12 @@ impl GfxResizeSession {
     }
 }
 
-async fn with_gfx_resize_session<F, Fut>(timeout: Duration, body: F)
-where
+/// With a `framebuffer`, the client decodes graphics on a thread of its own.
+async fn with_gfx_resize_session<F, Fut>(
+    framebuffer: Option<ironrdp_client::framebuffer::SharedFramebuffer>,
+    timeout: Duration,
+    body: F,
+) where
     F: FnOnce(GfxResizeSession) -> Fut,
     Fut: Future<Output = ()>,
 {
@@ -6959,13 +7123,14 @@ where
     use ironrdp_client::rdp::RdpClient;
 
     let (layout_tx, layout_rx) = mpsc::unbounded_channel();
-    let (_display_tx, display_rx) = mpsc::unbounded_channel();
+    let (keys_tx, keys_rx) = mpsc::unbounded_channel();
+    let (display_tx, display_rx) = mpsc::unbounded_channel();
     let pipelines = Arc::new(StdMutex::new(Vec::new()));
     let identity = test_tls_identity();
     let mut server = RdpServer::builder()
         .with_addr(([127, 0, 0, 1], 0))
         .with_tls(identity.make_acceptor().unwrap())
-        .with_input_handler(TestInputHandler)
+        .with_input_handler(KeyRecorder(keys_tx))
         .with_display_handler(LayoutDisplay {
             display: TestDisplay {
                 rx: Arc::new(Mutex::new(display_rx)),
@@ -7005,7 +7170,10 @@ where
                 .build()
                 .unwrap();
             let (output_tx, output_rx) = ironrdp_client::output_channel::output_channel(64);
-            let client = RdpClient::new(config, output_tx);
+            let mut client = RdpClient::new(config, output_tx);
+            if let Some(framebuffer) = framebuffer {
+                client = client.with_shared_framebuffer(framebuffer);
+            }
             let input = client.input_sender();
             let client_task = tokio::task::spawn_local(client.run());
             let result = tokio::time::timeout(
@@ -7014,6 +7182,8 @@ where
                     pipelines,
                     events,
                     layouts: layout_rx,
+                    display: display_tx,
+                    keys: keys_rx,
                     input: input.clone(),
                     output: output_rx,
                 }),
@@ -7028,11 +7198,16 @@ where
 }
 
 // oracle: spec MS-RDPEDISP §1.3: RDPGFX sessions restart surfaces instead of deactivating/reactivating.
+#[rstest::rstest]
+#[case::on_the_session_loop(None)]
+#[case::on_a_thread(Some(ironrdp_client::framebuffer::SharedFramebuffer::new()))]
 #[tokio::test]
-async fn graphics_reset_completes_resize_and_releases_the_next_layout_without_reconnecting() {
+async fn graphics_reset_completes_resize_and_releases_the_next_layout_without_reconnecting(
+    #[case] framebuffer: Option<ironrdp_client::framebuffer::SharedFramebuffer>,
+) {
     use ironrdp_client::rdp::RdpOutputEvent;
 
-    with_gfx_resize_session(Duration::from_secs(15), |mut session| async move {
+    with_gfx_resize_session(framebuffer, Duration::from_secs(15), |mut session| async move {
         session.wait_for_graphics().await;
         session.resize(1200, 800);
         assert_eq!(session.layouts.recv().await.unwrap().desktop_size(), (1200, 800));
@@ -7040,23 +7215,7 @@ async fn graphics_reset_completes_resize_and_releases_the_next_layout_without_re
         tokio::time::sleep(Duration::from_millis(50)).await;
         // The final reset is server-initiated, with no request outstanding.
         for expected in [(1200, 800), (1600, 900), (1280, 720)] {
-            let messages = {
-                let handle = Arc::clone(&session.pipelines.lock().unwrap()[0]);
-                let mut gfx = handle.lock().unwrap();
-                gfx.resize(expected.0, expected.1);
-                ironrdp_dvc::encode_dvc_messages(
-                    gfx.channel_id().unwrap(),
-                    gfx.drain_output(),
-                    ironrdp_svc::ChannelFlags::empty(),
-                )
-                .unwrap()
-            };
-            session
-                .events
-                .send(ServerEvent::Egfx(ironrdp_server::EgfxServerMessage::SendMessages {
-                    messages,
-                }))
-                .unwrap();
+            session.send_graphics(|gfx| gfx.resize(expected.0, expected.1));
             loop {
                 match session.output.recv().await.expect("client remains connected") {
                     RdpOutputEvent::DesktopSize(size) if (size.width, size.height) == expected => break,
@@ -7107,11 +7266,17 @@ async fn graphics_reset_completes_resize_and_releases_the_next_layout_without_re
 /// Negative control: a server that accepts the layout but never resets its graphics still gets the
 /// reconnect fallback, so a reset is what completes the resize, not the layout being received.
 // oracle: spec MS-RDPEDISP §1.3
+#[rstest::rstest]
+#[case::on_the_session_loop(None)]
+#[case::on_a_thread(Some(ironrdp_client::framebuffer::SharedFramebuffer::new()))]
 #[tokio::test]
-async fn graphics_resize_without_a_reset_falls_back_to_reconnecting() {
+async fn graphics_resize_without_a_reset_falls_back_to_reconnecting(
+    #[case] framebuffer: Option<ironrdp_client::framebuffer::SharedFramebuffer>,
+) {
     use ironrdp_client::rdp::{DisplayResizeFallbackReason, RdpOutputEvent};
 
-    with_gfx_resize_session(Duration::from_secs(15), |mut session| async move {
+    let shown = framebuffer.clone();
+    with_gfx_resize_session(framebuffer, Duration::from_secs(30), |mut session| async move {
         session.wait_for_graphics().await;
         session.resize(1200, 800);
         assert_eq!(session.layouts.recv().await.unwrap().desktop_size(), (1200, 800));
@@ -7128,6 +7293,89 @@ async fn graphics_resize_without_a_reset_falls_back_to_reconnecting() {
                 _ => {}
             }
         }
+        if let Some(shown) = shown {
+            // The new connection paints on the framebuffer the previous one left.
+            session.wait_for_connection(2).await;
+            session.fill_desktop((800, 600), 0..5);
+            session.wait_for_desktop(&shown, (800, 600), 4).await;
+        }
+    })
+    .await;
+}
+
+// oracle: spec MS-RDPBCGR §1.3.1.3: the session goes on after a Deactivation-Reactivation Sequence.
+#[tokio::test]
+async fn graphics_queued_before_a_reactivation_are_finished_first() {
+    use ironrdp_client::rdp::RdpOutputEvent;
+
+    let framebuffer = ironrdp_client::framebuffer::SharedFramebuffer::new();
+    let shown = framebuffer.clone();
+    with_gfx_resize_session(Some(framebuffer), Duration::from_secs(30), |mut session| async move {
+        session.wait_for_graphics().await;
+        for (size, next) in [((800, 600), (1200, 800)), ((640, 480), (1024, 768))] {
+            session.fill_desktop(size, 0..25);
+            session
+                .display
+                .send(DisplayUpdate::Resize(DesktopSize {
+                    width: next.0,
+                    height: next.1,
+                }))
+                .unwrap();
+            loop {
+                match session.output.recv().await.expect("client remains connected") {
+                    RdpOutputEvent::DesktopSize(size) if (size.width, size.height) == next => break,
+                    // Later changes are announced only once this damage was taken.
+                    RdpOutputEvent::FramebufferUpdated => {
+                        let _ = shown.lock().take_dirty();
+                    }
+                    RdpOutputEvent::Terminated(result) => panic!("unexpected termination: {result:?}"),
+                    _ => {}
+                }
+            }
+            session.fill_desktop((next.0 - 8, next.1), 30..33);
+            session.wait_for_desktop(&shown, (next.0 - 8, next.1), 32).await;
+        }
+    })
+    .await;
+}
+
+// oracle: mutant a session loop that decodes or paints by itself, which holds back input meanwhile
+#[tokio::test]
+async fn keys_reach_the_server_while_graphics_wait_to_be_painted() {
+    use ironrdp_client::framebuffer::SharedFramebuffer;
+    use ironrdp_client::rdp::RdpInputEvent;
+    use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
+
+    let framebuffer = SharedFramebuffer::new();
+    let shown = framebuffer.clone();
+    with_gfx_resize_session(Some(framebuffer), Duration::from_secs(30), |mut session| async move {
+        session.wait_for_graphics().await;
+
+        // The host holds the frame as it would while presenting, so nothing can be painted on it.
+        let (locked, is_locked) = oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let shown = shown.clone();
+            std::thread::spawn(move || {
+                let _held = shown.lock();
+                locked.send(()).unwrap();
+                released.recv().unwrap();
+            })
+        };
+        is_locked.await.unwrap();
+        session.fill_desktop((640, 480), 0..20);
+        for code in [30, 31, 32] {
+            let key = FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), code);
+            session
+                .input
+                .try_send(RdpInputEvent::FastPath([key].into_iter().collect()))
+                .unwrap();
+            assert_eq!(session.keys.recv().await, Some(code));
+        }
+        release.send(()).unwrap();
+        holder.join().unwrap();
+
+        session.wait_for_desktop(&shown, (640, 480), 19).await;
     })
     .await;
 }
@@ -8069,6 +8317,13 @@ async fn an_auto_reconnect_packet_to_a_server_without_a_cookie_has_its_credentia
 /// A server that holds an auto-reconnect cookie and whose cookies are issued on request or at
 /// activation, with the channel that feeds its display.
 fn auto_reconnect_server(on_request: bool) -> (RdpServer, UnboundedSender<DisplayUpdate>) {
+    auto_reconnect_server_with(on_request, None)
+}
+
+fn auto_reconnect_server_with(
+    on_request: bool,
+    graphics: Option<Box<dyn GfxServerFactory>>,
+) -> (RdpServer, UnboundedSender<DisplayUpdate>) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init();
@@ -8089,6 +8344,7 @@ fn auto_reconnect_server(on_request: bool) -> (RdpServer, UnboundedSender<Displa
         })
         .with_auto_reconnect_cookie(Some(issued_auto_reconnect_cookie()))
         .with_auto_reconnect_on_request(on_request)
+        .with_gfx_factory(graphics)
         .build();
     server.set_credentials(Some(server::Credentials {
         username: USERNAME.into(),
@@ -11493,16 +11749,23 @@ enum AfterInterruption {
 
 /// Interrupts a session that holds an auto-reconnect cookie, and returns how many attempts to reconnect the client made,
 /// how many succeeded, and whether the session ended without an error once the test closed it.
+///
+/// The client decodes graphics on a thread of its own, and shows new ones on every connection before the test goes on.
 async fn interrupted_session(after: AfterInterruption) -> (u32, u32, bool) {
     use ironrdp_client::rdp::{AutoReconnectDecision, RdpClient, RdpOutputEvent};
 
-    let (server, display_tx) = auto_reconnect_server(false);
+    let pipelines: Arc<StdMutex<Vec<ironrdp_server::GfxServerHandle>>> = Arc::default();
+    let graphics = WindowGfxFactory {
+        handles: Arc::clone(&pipelines),
+    };
+    let (server, display_tx) = auto_reconnect_server_with(false, Some(Box::new(graphics)));
     let events = server.event_sender().clone();
     with_server(server, display_tx, async move |server_addr, _, _, _display_tx| {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let (interrupt, interrupted) = oneshot::channel::<()>();
         let closes_when_done = matches!(after, AfterInterruption::Away(_));
+        let server_events = events.clone();
         let relay = tokio::task::spawn_local(async move {
             let mut listener = listener;
             {
@@ -11548,7 +11811,44 @@ async fn interrupted_session(after: AfterInterruption) -> (u32, u32, bool) {
         });
         let config = shutdown_test_client_config(address, USERNAME, PASSWORD, false);
         let (output_tx, mut output_rx) = ironrdp_client::output_channel::output_channel(64);
-        let client = RdpClient::new(config, output_tx).with_auto_reconnect(20);
+        let framebuffer = ironrdp_client::framebuffer::SharedFramebuffer::new();
+        let client = RdpClient::new(config, output_tx)
+            .with_auto_reconnect(20)
+            .with_shared_framebuffer(framebuffer.clone());
+        // Waits until the client shows what the server draws on its `count`th connection.
+        let shows_graphics = async |count: usize, size| {
+            loop {
+                let ready = pipelines
+                    .lock()
+                    .unwrap()
+                    .get(count - 1)
+                    .filter(|gfx| gfx.lock().unwrap().is_ready())
+                    .cloned();
+                let Some(gfx) = ready else {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    continue;
+                };
+                let messages = {
+                    let mut gfx = gfx.lock().unwrap();
+                    fill_desktop(&mut gfx, size, 0..20);
+                    ironrdp_dvc::encode_dvc_messages(
+                        gfx.channel_id().unwrap(),
+                        gfx.drain_output(),
+                        ironrdp_svc::ChannelFlags::empty(),
+                    )
+                    .unwrap()
+                };
+                server_events
+                    .send(ServerEvent::Egfx(ironrdp_server::EgfxServerMessage::SendMessages {
+                        messages,
+                    }))
+                    .unwrap();
+                while !shows(&framebuffer, size, 19) || gfx.lock().unwrap().frames_in_flight() != 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                break;
+            }
+        };
         let input = client.input_sender();
         let client_task = tokio::task::spawn_local(client.run());
 
@@ -11556,6 +11856,7 @@ async fn interrupted_session(after: AfterInterruption) -> (u32, u32, bool) {
             while !input.auto_reconnect_cookie_available() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+            shows_graphics(1, (800, 600)).await;
             interrupt.send(()).unwrap();
             let (mut attempts, mut resumed) = (0, 0);
             loop {
@@ -11571,6 +11872,7 @@ async fn interrupted_session(after: AfterInterruption) -> (u32, u32, bool) {
                     RdpOutputEvent::AutoReconnected => {
                         resumed += 1;
                         if closes_when_done {
+                            shows_graphics(2, (1200, 800)).await;
                             input.request_graceful_close();
                         }
                     }
@@ -11688,6 +11990,7 @@ fn shutdown_test_client_config(
         .with_client_dir("C:\\")
         .with_platform(MajorPlatformType::WINDOWS)
         .with_client_name("client")
+        .with_graphics_pipeline(true)
         .with_clipboard(ironrdp_client::config::ClipboardType::Disable)
         .build()
         .expect("client configuration")

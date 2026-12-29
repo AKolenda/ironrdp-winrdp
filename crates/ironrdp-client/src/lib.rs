@@ -48,6 +48,7 @@ pub mod entra;
 pub mod framebuffer;
 #[cfg(any(feature = "video", feature = "teams-webrtc"))]
 mod geometry;
+mod graphics_thread;
 pub mod h264;
 #[cfg(windows)]
 mod hvsocket;
