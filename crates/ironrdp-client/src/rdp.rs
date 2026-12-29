@@ -2718,6 +2718,21 @@ impl AttemptFailure {
     }
 }
 
+/// Whether the first I/O error in the chain of `error` is the operating system giving up on the network.
+fn network_lost(error: &(dyn core::error::Error + 'static)) -> bool {
+    core::iter::successors(Some(error), |error| error.source())
+        .find_map(|error| error.downcast_ref::<io::Error>())
+        .is_some_and(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::TimedOut
+                    | io::ErrorKind::NetworkUnreachable
+                    | io::ErrorKind::HostUnreachable
+                    | io::ErrorKind::NetworkDown
+            )
+        })
+}
+
 /// Whether the first I/O error in the chain of `error` is the server closing the connection.
 fn closed_by_server(error: &(dyn core::error::Error + 'static)) -> bool {
     core::iter::successors(Some(error), |error| error.source())
@@ -7086,7 +7101,7 @@ async fn active_session(
                     match udp_payload {
                     None => {
                         if active_stage.reliable_udp_dvc_tunnel_in_use() {
-                            return tunnel_lost(
+                            return transport_lost(
                                 ironrdp_session::general_err!("reliable UDP tunnel closed"),
                                 &mut reader,
                                 &mut active_stage,
@@ -7170,10 +7185,7 @@ async fn active_session(
                 }
                 sent = writer.send_bulk(), if writer.has_bulk() && !defer_read && !graceful_shutdown_sent => {
                     if let Err(error) = sent {
-                        return Ok(RdpControlFlow::TransportFailure(ironrdp_session::custom_err!(
-                            "write virtual channel data",
-                            error
-                        )));
+                        return transport_lost(ironrdp_session::custom_err!("write virtual channel data", error), &mut reader, &mut active_stage, &mut image, close_receiver).await;
                     }
                     ActiveSessionIteration::outputs(Vec::new())
                 }
@@ -8006,7 +8018,7 @@ async fn active_session(
                             ));
                         };
                         if let Err(error) = result {
-                            return tunnel_lost(
+                            return transport_lost(
                                 ironrdp_session::custom_err!("write reliable UDP tunnel data", error),
                                 &mut reader,
                                 &mut active_stage,
@@ -8087,10 +8099,14 @@ async fn active_session(
                         ));
                     };
                     if let Err(error) = result {
-                        return Ok(RdpControlFlow::TransportFailure(ironrdp_session::custom_err!(
-                            "write response",
-                            error
-                        )));
+                        return transport_lost(
+                            ironrdp_session::custom_err!("write response", error),
+                            &mut reader,
+                            &mut active_stage,
+                            &mut image,
+                            close_receiver,
+                        )
+                        .await;
                     }
                 }
                 ActiveStageOutput::GraphicsUpdate(region) => {
@@ -8309,10 +8325,14 @@ async fn active_session(
                                 ));
                             };
                             if let Err(error) = result {
-                                return Ok(RdpControlFlow::TransportFailure(ironrdp_session::custom_err!(
-                                    "write post-logon redraw request",
-                                    error
-                                )));
+                                return transport_lost(
+                                    ironrdp_session::custom_err!("write post-logon redraw request", error),
+                                    &mut reader,
+                                    &mut active_stage,
+                                    &mut image,
+                                    close_receiver,
+                                )
+                                .await;
                             }
                         }
 
@@ -8419,10 +8439,17 @@ async fn active_session(
                                 ));
                             };
                             if let Err(error) = result {
-                                return Ok(RdpControlFlow::TransportFailure(ironrdp_session::custom_err!(
-                                    "write deactivation-reactivation sequence step",
-                                    error
-                                )));
+                                return transport_lost(
+                                    ironrdp_session::custom_err!(
+                                        "write deactivation-reactivation sequence step",
+                                        error
+                                    ),
+                                    &mut reader,
+                                    &mut active_stage,
+                                    &mut image,
+                                    close_receiver,
+                                )
+                                .await;
                             }
                         }
                         if let ConnectionActivationState::Redirected { redirection } =
@@ -8525,10 +8552,14 @@ async fn active_session(
                                         ));
                                     };
                                     if let Err(error) = result {
-                                        return Ok(RdpControlFlow::TransportFailure(ironrdp_session::custom_err!(
-                                            "write RAIL desktop size update",
-                                            error
-                                        )));
+                                        return transport_lost(
+                                            ironrdp_session::custom_err!("write RAIL desktop size update", error),
+                                            &mut reader,
+                                            &mut active_stage,
+                                            &mut image,
+                                            close_receiver,
+                                        )
+                                        .await;
                                     }
                                 }
                             }
@@ -8580,10 +8611,14 @@ async fn active_session(
                             ));
                         };
                         if let Err(error) = result {
-                            return Ok(RdpControlFlow::TransportFailure(ironrdp_session::custom_err!(
-                                "write multitransport response",
-                                error
-                            )));
+                            return transport_lost(
+                                ironrdp_session::custom_err!("write multitransport response", error),
+                                &mut reader,
+                                &mut active_stage,
+                                &mut image,
+                                close_receiver,
+                            )
+                            .await;
                         }
                     }
                 }
@@ -8860,7 +8895,7 @@ async fn active_session(
                                     ));
                                 };
                                 if let Err(error) = result {
-                                    return tunnel_lost(
+                                    return transport_lost(
                                         ironrdp_session::custom_err!("write pending resize over reliable UDP", error),
                                         &mut reader,
                                         &mut active_stage,
@@ -8886,10 +8921,14 @@ async fn active_session(
                             ));
                         };
                         if let Err(error) = result {
-                            return Ok(RdpControlFlow::TransportFailure(ironrdp_session::custom_err!(
-                                "write pending resize",
-                                error
-                            )));
+                            return transport_lost(
+                                ironrdp_session::custom_err!("write pending resize", error),
+                                &mut reader,
+                                &mut active_stage,
+                                &mut image,
+                                close_receiver,
+                            )
+                            .await;
                         }
                     }
                 }
@@ -8968,18 +9007,23 @@ async fn complete_send<E>(
     cancelable_operation(send, close_receiver).await.flatten()
 }
 
-/// How a session ends once its reliable UDP tunnel failed with `error`.
+/// How a session ends once its reliable UDP tunnel or a write to the main connection failed with `error`.
 ///
-/// A server that ends the session says why on the main connection, but closing the tunnel can reach the client first.
+/// A server that ends the session says why on the main connection, but the client can notice that it closed the tunnel,
+/// or that it no longer accepts data, before reading the reason.
 /// Reconnecting then would take the session back from the client it was given to, so give the main connection a moment
 /// to deliver the reason, or to end without one.
-async fn tunnel_lost(
+/// A lost network delivers neither.
+async fn transport_lost(
     error: SessionError,
     reader: &mut ironrdp_tokio::TokioFramed<tokio::io::ReadHalf<Box<dyn AsyncReadWrite + Unpin + Send + Sync>>>,
     active_stage: &mut ActiveStage,
     image: &mut DecodedImage,
     close_receiver: &mut watch::Receiver<bool>,
 ) -> SessionResult<RdpControlFlow> {
+    if network_lost(&error) {
+        return Ok(RdpControlFlow::TransportFailure(error));
+    }
     let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
     loop {
         let read = cancelable_operation(tokio::time::timeout_at(deadline, reader.read_pdu()), close_receiver).await;
@@ -10320,7 +10364,7 @@ mod tests {
             let mut image = DecodedImage::new(PixelFormat::RgbA32, 16, 16);
             let (_close, mut close_receiver) = watch::channel(false);
             let error = ironrdp_session::general_err!("reliable UDP tunnel closed");
-            tunnel_lost(error, &mut reader, &mut active_stage, &mut image, &mut close_receiver)
+            transport_lost(error, &mut reader, &mut active_stage, &mut image, &mut close_receiver)
                 .await
                 .unwrap()
         }

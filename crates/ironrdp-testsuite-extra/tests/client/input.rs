@@ -57,6 +57,45 @@ async fn an_input_reservation_cannot_block_idle_transports() {
     ));
 }
 
+// oracle: spec MS-RDPBCGR section 2.2.2.3 (the server says that it ends the session, and only then hangs up)
+#[tokio::test(start_paused = true)]
+async fn a_failed_write_still_reports_that_the_server_ended_the_session() {
+    use ironrdp_pdu::input::fast_path::KeyboardFlags;
+    use ironrdp_rdpeudp_tokio::UdpTransport;
+    use tokio::io::AsyncWriteExt as _;
+
+    let (tcp, mut peer) = tokio::io::duplex(64);
+    let (_datagram, rx) = mpsc::channel(1);
+    let (tx, _out) = mpsc::channel(1);
+    let (_channels, channel) = mpsc::unbounded_channel();
+    let (_stop, close) = watch::channel(false);
+    let (sender, input) = RdpInputSender::channel(1);
+
+    // MCS Disconnect Provider Ultimatum with the reason rn-user-requested, which the server has sent when it hangs up.
+    peer.write_all(&[0x03, 0x00, 0x00, 0x09, 0x02, 0xf0, 0x80, 0x21, 0x80])
+        .await
+        .unwrap();
+    drop(peer);
+    // Queued input goes first, and fails.
+    let key = FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 30);
+    sender
+        .try_send(RdpInputEvent::FastPath([key].into_iter().collect()))
+        .unwrap();
+
+    let ended_by_user = ironrdp_client::rdp::__test_active_session(
+        connection(),
+        tcp,
+        UdpTransport::from_channels(rx, tx),
+        sender,
+        input,
+        channel,
+        close,
+    )
+    .await
+    .unwrap();
+    assert!(ended_by_user);
+}
+
 // TS_FP_UPDATE_PTR_DEFAULT
 const POINTER: [u8; 5] = [0, 5, 6, 0, 0];
 
