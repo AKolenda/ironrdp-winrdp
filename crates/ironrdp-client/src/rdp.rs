@@ -2068,6 +2068,13 @@ impl RdpClient {
                                     // The gateway may still replace this connection.
                                     &mut None,
                                 ),
+                                // The gateway would submit the refused credentials again, and its own failure would
+                                // hide the refusal from the policy below.
+                                |error| {
+                                    reconnect_attempt == 0
+                                        || !sign_in.started()
+                                        || AttemptFailure::of(error, true) != AttemptFailure::Final
+                                },
                                 || gateway_connect,
                             ))
                             .await
@@ -2965,11 +2972,13 @@ impl ConnectionTimer {
 /// Detect-mode connection: try a direct RDP connection, then the gateway.
 ///
 /// Returns `None` if the session is cancelled before a connection result is
-/// produced. A cancelled direct attempt does not start the gateway.
+/// produced. A cancelled direct attempt does not start the gateway, and neither
+/// does one whose error `may_fall_back` declines.
 #[doc(hidden)]
 pub async fn connect_preferring_direct<T, E, GFut>(
     close_receiver: &mut watch::Receiver<bool>,
     connect_direct: impl Future<Output = Result<T, E>>,
+    may_fall_back: impl FnOnce(&E) -> bool,
     connect_gateway: impl FnOnce() -> GFut,
 ) -> Option<Result<T, E>>
 where
@@ -2978,6 +2987,7 @@ where
 {
     match Box::pin(cancelable_operation(connect_direct, close_receiver)).await {
         Some(Ok(result)) => Some(Ok(result)),
+        Some(Err(direct_error)) if !may_fall_back(&direct_error) => Some(Err(direct_error)),
         Some(Err(direct_error)) => {
             info!(
                 error = %direct_error,

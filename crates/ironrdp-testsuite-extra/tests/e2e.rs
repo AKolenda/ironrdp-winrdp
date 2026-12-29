@@ -11745,6 +11745,8 @@ enum AfterInterruption {
     Dropped,
     /// The server refuses the sign-in.
     Refused,
+    /// The server refuses the sign-in, and the gateway to try instead cannot be reached.
+    RefusedBeforeGateway,
 }
 
 /// Interrupts a session that holds an auto-reconnect cookie, and returns how many attempts to reconnect the client made,
@@ -11765,6 +11767,7 @@ async fn interrupted_session(after: AfterInterruption) -> (u32, u32, bool) {
         let address = listener.local_addr().unwrap();
         let (interrupt, interrupted) = oneshot::channel::<()>();
         let closes_when_done = matches!(after, AfterInterruption::Away(_));
+        let through_gateway = matches!(after, AfterInterruption::RefusedBeforeGateway);
         let server_events = events.clone();
         let relay = tokio::task::spawn_local(async move {
             let mut listener = listener;
@@ -11784,7 +11787,7 @@ async fn interrupted_session(after: AfterInterruption) -> (u32, u32, bool) {
                         listener = TcpListener::bind(address).await.unwrap();
                     }
                     AfterInterruption::Dropped => {}
-                    AfterInterruption::Refused => {
+                    AfterInterruption::Refused | AfterInterruption::RefusedBeforeGateway => {
                         // Without the cookie the server falls back to the credentials.
                         events.send(ServerEvent::SetAutoReconnectCookie(None)).unwrap();
                         events
@@ -11810,6 +11813,21 @@ async fn interrupted_session(after: AfterInterruption) -> (u32, u32, bool) {
             }
         });
         let config = shutdown_test_client_config(address, USERNAME, PASSWORD, false);
+        let config = if through_gateway {
+            // Nothing listens on a port that was just released.
+            let gateway = TcpListener::bind(("127.0.0.1", 0)).await.unwrap().local_addr().unwrap();
+            shutdown_test_client_builder(address, USERNAME, PASSWORD, false)
+                .with_transport(ironrdp_client::config::TransportKind::Gateway {
+                    endpoint: gateway.to_string(),
+                    prefer_direct: true,
+                })
+                .with_gateway_username(USERNAME)
+                .with_gateway_password(PASSWORD)
+                .build()
+                .expect("gateway configuration")
+        } else {
+            config
+        };
         let (output_tx, mut output_rx) = ironrdp_client::output_channel::output_channel(64);
         let framebuffer = ironrdp_client::framebuffer::SharedFramebuffer::new();
         let client = RdpClient::new(config, output_tx)
@@ -11912,7 +11930,17 @@ async fn client_leaves_a_session_that_the_server_drops_right_after_reconnecting(
 // oracle: mutant that repeats a refused sign-in, which can lock the account
 #[tokio::test]
 async fn client_does_not_repeat_a_refused_sign_in() {
-    let (attempts, resumed, closed) = interrupted_session(AfterInterruption::Refused).await;
+    assert_one_refused_attempt(AfterInterruption::Refused).await;
+}
+
+// oracle: mutant that classifies only the failure of the gateway, after the direct sign-in was refused
+#[tokio::test]
+async fn client_does_not_repeat_a_direct_sign_in_that_was_refused_before_the_gateway_failed() {
+    assert_one_refused_attempt(AfterInterruption::RefusedBeforeGateway).await;
+}
+
+async fn assert_one_refused_attempt(after: AfterInterruption) {
+    let (attempts, resumed, closed) = interrupted_session(after).await;
     assert_eq!((attempts, resumed), (1, 0));
     assert!(!closed);
 }
@@ -11979,6 +12007,17 @@ fn shutdown_test_client_config(
     password: &str,
     credssp: bool,
 ) -> ironrdp_client::config::Config {
+    shutdown_test_client_builder(address, username, password, credssp)
+        .build()
+        .expect("client configuration")
+}
+
+fn shutdown_test_client_builder(
+    address: SocketAddr,
+    username: &str,
+    password: &str,
+    credssp: bool,
+) -> ironrdp_client::config::ConfigBuilder {
     use ironrdp_client::config::{ConfigBuilder, Destination};
 
     ConfigBuilder::new()
@@ -11992,8 +12031,6 @@ fn shutdown_test_client_config(
         .with_client_name("client")
         .with_graphics_pipeline(true)
         .with_clipboard(ironrdp_client::config::ClipboardType::Disable)
-        .build()
-        .expect("client configuration")
 }
 
 async fn client_session_result(
