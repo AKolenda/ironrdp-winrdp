@@ -10,6 +10,8 @@
 //! [\[MS-RDPBCGR\] 2.2.9.2.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/f4ed1422-2eed-4474-bafb-42ab35ad3707
 //! [\[MS-RDPEGFX\] 2.2.4.1.1.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/4720bbf2-b369-43d5-8e50-975e4ab7e29d
 
+use std::borrow::Cow;
+
 use ironrdp_core::{DecodeResult, ReadCursor, invalid_field_err};
 
 const HEADER_SIZE: usize = 4 /* LumaPlaneByteCount */
@@ -123,19 +125,21 @@ pub fn decode(data: &[u8], width: u16, height: u16) -> DecodeResult<Vec<u8>> {
     // Neither dimension is zero, because each plane above holds at least one byte.
     let mut pixels = vec![0xFF; pixel_count * 4];
     let out_rows = bytemuck::cast_slice_mut::<u8, [u8; 4]>(&mut pixels);
-    let mut upsampled = (vec![0; chroma_width * 2], vec![0; chroma_width * 2]);
+    // UNTESTED: To keep temporary storage independent of bitmap height for raw planes, check that
+    // decoding an all-raw stream allocates only the output and, for 4:2:0, two chroma rows.
+    let mut upsampled = (chroma_subsampling != 0).then(|| (vec![0; chroma_width * 2], vec![0; chroma_width * 2]));
     for (y, out) in out_rows.chunks_exact_mut(w).enumerate() {
         let luma = &luma[y * luma_width..][..w];
-        let (co, cg) = if chroma_subsampling == 0 {
-            (&co[y * chroma_width..][..w], &cg[y * chroma_width..][..w])
-        } else {
-            for (plane, row) in [(&co, &mut upsampled.0), (&cg, &mut upsampled.1)] {
+        let (co, cg) = if let Some(rows) = &mut upsampled {
+            for (plane, row) in [(&co, &mut rows.0), (&cg, &mut rows.1)] {
                 let samples = &plane[y / 2 * chroma_width..][..chroma_width];
                 for (pair, sample) in row.chunks_exact_mut(2).zip(samples) {
                     pair.fill(*sample);
                 }
             }
-            (&upsampled.0[..w], &upsampled.1[..w])
+            (&rows.0[..w], &rows.1[..w])
+        } else {
+            (&co[y * chroma_width..][..w], &cg[y * chroma_width..][..w])
         };
 
         for (((pixel, &luma), &co), &cg) in out.iter_mut().zip(luma).zip(co).zip(cg) {
@@ -152,7 +156,7 @@ pub fn decode(data: &[u8], width: u16, height: u16) -> DecodeResult<Vec<u8>> {
     Ok(pixels)
 }
 
-fn decode_plane(data: &[u8], expected_len: usize, field: &'static str) -> DecodeResult<Vec<u8>> {
+fn decode_plane<'a>(data: &'a [u8], expected_len: usize, field: &'static str) -> DecodeResult<Cow<'a, [u8]>> {
     if data.len() > expected_len {
         return Err(invalid_field_err!(
             field,
@@ -160,7 +164,7 @@ fn decode_plane(data: &[u8], expected_len: usize, field: &'static str) -> Decode
         ));
     }
     if data.len() == expected_len {
-        return Ok(data.to_vec());
+        return Ok(Cow::Borrowed(data));
     }
     if data.len() < RLE_END_DATA_SIZE {
         return Err(invalid_field_err!(field, "RLE plane is missing its four-byte EndData"));
@@ -220,7 +224,7 @@ fn decode_plane(data: &[u8], expected_len: usize, field: &'static str) -> Decode
     }
     decoded[filled..].copy_from_slice(&data[segments_end..]);
 
-    Ok(decoded)
+    Ok(Cow::Owned(decoded))
 }
 
 fn ycocg_to_rgb(color_loss_level: u8, luma: u8, co: u8, cg: u8) -> (u8, u8, u8) {
@@ -273,7 +277,7 @@ mod tests {
     #[test]
     fn decodes_rle_plane_with_raw_end_data() {
         let plane = decode_plane(&[0x33, 0x33, 0x02, 1, 2, 3, 4], 8, "test").unwrap();
-        assert_eq!(plane, [0x33, 0x33, 0x33, 0x33, 1, 2, 3, 4]);
+        assert_eq!(plane.as_ref(), [0x33, 0x33, 0x33, 0x33, 1, 2, 3, 4]);
     }
 
     // oracle: spec MS-RDPNSC §2.2.2.2.1 (run length is RunLengthFactor1 + 2)
