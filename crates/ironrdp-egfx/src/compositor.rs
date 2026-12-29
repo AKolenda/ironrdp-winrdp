@@ -1271,9 +1271,11 @@ impl Compositor {
             let surface = surfaces
                 .get(&dirty.surface_id)
                 .filter(|surface| !surface.layers.is_empty());
+            let regions =
+                |single: Option<DirtyRegion>, parts| single.into_iter().map(|dirty| (dirty, None)).chain(parts);
             let mut parts: Vec<(DirtyRegion, Option<PictureLayer>)> = Vec::new();
             let Some(surface) = surface else {
-                return vec![(dirty, None)];
+                return regions(Some(dirty), parts);
             };
             let surface_id = dirty.surface_id;
             for layer in surface.layers.iter().filter_map(|layer| layer.within(&dirty.rect)) {
@@ -1282,7 +1284,7 @@ impl Compositor {
             }
             let uncovered = surface.layers.uncovered(&dirty.rect).into_iter();
             parts.extend(uncovered.map(|rect| (DirtyRegion { surface_id, rect }, None)));
-            parts
+            regions(None, parts)
         });
         owned.chain(parts.filter_map(move |(dirty, picture)| {
             let surface = surfaces.get(&dirty.surface_id)?;
