@@ -842,6 +842,38 @@ fn an_invalid_clearcodec_update_changes_nothing_when_decoded_in_place() {
     );
 }
 
+// oracle: mutant that holds the parsed data of any number of overlapping RLEX regions at once
+#[test]
+fn overlapping_clearcodec_regions_are_decoded_one_at_a_time() {
+    // Two colors and one run over the whole region.
+    let region = |stop_and_depth: u8| {
+        let mut region = [0u16, 0, 8, 8].map(u16::to_le_bytes).concat();
+        let data = [2, 1, 2, 3, 4, 5, 6, stop_and_depth, 63];
+        region.extend(u32::try_from(data.len()).unwrap().to_le_bytes());
+        region.push(2);
+        region.extend(data);
+        region
+    };
+    let updates = Updates::default();
+    let mut client = client_drawing_to(Box::new(OutputOnly(updates.clone())), 8, 8);
+    let mut draw = |regions: Vec<u8>| {
+        let stream = clearcodec_stream(0, None, [&[], &[], &regions]);
+        render_frame(
+            &mut client,
+            8,
+            8,
+            vec![wire(Codec1Type::ClearCodec, rect(0, 0, 8, 8), stream)],
+        )
+    };
+
+    let first = draw(region(0));
+    assert_eq!(first, [3, 2, 1, 0xFF].repeat(64));
+    assert!(updates.0.lock().unwrap().is_empty(), "one region is decoded in place");
+    let last = draw([region(0), region(1)].concat());
+    assert_eq!(last, [6, 5, 4, 0xFF].repeat(64));
+    assert_eq!(updates.0.lock().unwrap().len(), 1, "overlapping ones are not");
+}
+
 /// Marks a surface as changed without changing it, to read it through the output.
 fn repaint(width: u16, height: u16) -> GfxPdu {
     GfxPdu::SurfaceToSurface(SurfaceToSurfacePdu {

@@ -385,7 +385,8 @@ impl<'a> Region<'a> {
     fn decode_all(data: &'a [u8], bitmap_width: u16, bitmap_height: u16) -> Option<Vec<Self>> {
         let subcodecs = decode_subcodec_layer(data).ok()?;
         let mut budget = usize::from(bitmap_width).checked_mul(usize::from(bitmap_height))?;
-        for sub in subcodecs.iter().filter(|sub| sub.codec_id == SubcodecId::NsCodec) {
+        // Raw regions are only borrowed. The data of any other is at most a few times larger than its pixels.
+        for sub in subcodecs.iter().filter(|sub| sub.codec_id != SubcodecId::Raw) {
             budget = budget.checked_sub(usize::from(sub.width).checked_mul(usize::from(sub.height))?)?;
         }
         subcodecs
