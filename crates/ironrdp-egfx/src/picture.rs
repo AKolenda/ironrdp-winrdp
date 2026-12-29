@@ -278,13 +278,23 @@ impl PictureLayer {
         };
         let mut shown: Vec<ExclusiveRectangle> = Vec::new();
         for rectangle in rectangles {
-            let Some(mut rectangle) = intersection(&rectangle, &bounds).map(|r| vec![r]) else {
+            let Some(rectangle) = intersection(&rectangle, &bounds) else {
                 continue;
             };
-            for earlier in &shown {
-                rectangle = rectangle.iter().flat_map(|r| difference(r, earlier)).collect();
+            // UNTESTED: Subtracting disjoint tiles here would allocate for every pair.
+            // Check that only the output vector grows here and when merging disjoint tiles in PictureLayers::show.
+            let mut overlaps = shown
+                .iter()
+                .filter(|earlier| intersection(&rectangle, earlier).is_some());
+            let Some(first) = overlaps.next() else {
+                shown.push(rectangle);
+                continue;
+            };
+            let mut parts: Vec<_> = difference(&rectangle, first).collect();
+            for earlier in overlaps {
+                parts = parts.iter().flat_map(|r| difference(r, earlier)).collect();
             }
-            shown.append(&mut rectangle);
+            shown.extend(parts);
         }
         Self {
             picture,
@@ -418,19 +428,17 @@ impl PictureLayers {
             return;
         }
         // The same picture can arrive in several parts.
-        if let Some(same) = self.0.iter().position(|shown| {
+        if let Some(same) = self.0.iter_mut().find(|shown| {
             shown.picture.is(&layer.picture)
                 && shown.origin == layer.origin
                 && shown.rectangles.len() + layer.rectangles.len() <= MAX_LAYER_RECTANGLES
         }) {
             for rectangle in &layer.rectangles {
-                self.0[same].rectangles = self.0[same]
-                    .rectangles
-                    .iter()
-                    .flat_map(|r| difference(r, rectangle))
-                    .collect();
+                if same.rectangles.iter().any(|r| intersection(r, rectangle).is_some()) {
+                    same.rectangles = same.rectangles.iter().flat_map(|r| difference(r, rectangle)).collect();
+                }
             }
-            self.0[same].rectangles.extend(layer.rectangles);
+            same.rectangles.extend(layer.rectangles);
             return;
         }
         for rectangle in &layer.rectangles {
