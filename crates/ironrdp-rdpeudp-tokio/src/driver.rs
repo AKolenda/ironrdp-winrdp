@@ -369,7 +369,8 @@ impl<S: DatagramIo> Driver<S> {
     ///
     /// [RFC 1122]: https://www.rfc-editor.org/rfc/rfc1122#section-4.2.3.9
     fn lost_on_the_path(&self, error: &io::Error) -> bool {
-        let lost = self.conn.is_established()
+        // The acknowledgment that ends the handshake still belongs to it: until it is sent, falling back must not wait.
+        let lost = self.connected_signaled
             && matches!(
                 error.kind(),
                 io::ErrorKind::NetworkUnreachable
@@ -854,6 +855,16 @@ mod tests {
 
         let link = Arc::new(NoRoute::default());
         let mut established = make_driver(Arc::clone(&link), established_client_connection());
+        // The same goes for the acknowledgment that ends the handshake.
+        established.queue_write(vec![7; 128]).unwrap();
+        established
+            .drain_transmits()
+            .await
+            .expect_err("fail fast on the last ACK");
+
+        let link = Arc::new(NoRoute::default());
+        let mut established = make_driver(Arc::clone(&link), established_client_connection());
+        established.connected_signaled = true;
         established.queue_write(vec![7; 128]).unwrap();
         // The retransmission timer sends the data again until it leaves this computer.
         tokio::time::timeout(Duration::from_secs(20), async {
