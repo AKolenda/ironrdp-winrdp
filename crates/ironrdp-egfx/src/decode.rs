@@ -218,6 +218,7 @@ impl Yuv420Frame {
         }
 
         self.y.clear();
+        self.y.reserve(columns * rows);
         for row in luma.chunks(luma_stride).take(rows) {
             self.y.extend_from_slice(&row[..columns]);
         }
