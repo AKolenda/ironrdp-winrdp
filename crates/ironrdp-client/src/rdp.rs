@@ -4969,9 +4969,10 @@ async fn connect_gateway(
     rdpdr_factory: RdpdrFactoryRef<'_>,
     auto_reconnect_cookie: Option<&ServerAutoReconnect>,
 ) -> ConnectorResult<ConnectOutput> {
-    config.sign_in.start();
     #[cfg(feature = "entra-auth")]
     if config.properties.get::<i64>("gatewaybrokeringtype") == Some(1) {
+        // The service signs in with tokens before there is a connection to a gateway.
+        config.sign_in.start();
         return crate::avd::connect_avd_gateway(
             config,
             gw,
@@ -5024,7 +5025,6 @@ async fn connect_gateway_rpch(
     rdpdr_factory: RdpdrFactoryRef<'_>,
     auto_reconnect_cookie: Option<&ServerAutoReconnect>,
 ) -> ConnectorResult<ConnectOutput> {
-    config.sign_in.start();
     let gw_target = gateway_connect_target(config, gw);
     let (gw_stream, client_addr) = ironrdp_mstsgu::RpchStream::connect_with_port_and_certificate_validation(
         &gw_target,
@@ -5066,6 +5066,7 @@ fn gateway_connect_target(config: &Config, gw: &crate::config::GatewayConfig) ->
             crate::config::SspiBackend::Windows => ironrdp_mstsgu::GwSspiBackend::Windows,
         },
         server: config.destination.name().to_owned(),
+        sign_in_started: Arc::clone(&config.sign_in.0),
     }
 }
 

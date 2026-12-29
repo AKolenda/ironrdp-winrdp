@@ -72,6 +72,31 @@ async fn native_tls_rejects_gateway_certificate_callback() {
     server.await.expect("TLS server task");
 }
 
+// oracle: mutant that reports a sign-in to a gateway that never got as far as TLS, or none to one that did
+#[tokio::test]
+async fn a_sign_in_starts_only_once_the_gateway_connection_is_encrypted() {
+    for encrypts in [false, true] {
+        let (listener, acceptor) = tls_listener().await;
+        let target = gateway_target(listener.local_addr().expect("gateway listener address"));
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept the gateway connection");
+            if encrypts {
+                let _ = acceptor.accept(stream).await;
+            }
+        });
+
+        let result = GatewayTransport::connect_tls(
+            &target,
+            CertificateValidation::DangerouslyAcceptInvalidCertificate,
+            None,
+        )
+        .await;
+        assert!(result.is_err(), "the gateway hangs up");
+        assert_eq!(target.sign_in_started.load(Ordering::Relaxed), encrypts);
+        server.await.expect("gateway task");
+    }
+}
+
 #[tokio::test]
 async fn dangerous_policy_with_gateway_callback_is_rejected() {
     let target = gateway_target("127.0.0.1:1".parse().expect("socket address"));
@@ -459,5 +484,6 @@ fn gateway_target(address: core::net::SocketAddr) -> GwConnectTarget {
         smart_card: None,
         sspi_backend: ironrdp_mstsgu::GwSspiBackend::Sspi,
         server: "server.test".to_owned(),
+        sign_in_started: Arc::default(),
     }
 }

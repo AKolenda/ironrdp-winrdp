@@ -5,6 +5,7 @@
 
 use core::marker::PhantomData;
 use core::pin::Pin;
+use core::sync::atomic::Ordering;
 use core::task::{Context, Poll};
 use core::time::Duration;
 use std::collections::VecDeque;
@@ -1832,6 +1833,7 @@ impl RpchStream {
             certificate_validation_callback.clone(),
         )
         .await?;
+        target.sign_in_started.store(true, Ordering::Relaxed);
         let provider = GatewayChannelProvider {
             endpoint: target.gw_endpoint.clone(),
             certificate_validation,
@@ -2406,6 +2408,7 @@ mod tests {
             smart_card: None,
             sspi_backend: GwSspiBackend::Sspi,
             server: "rdp.contoso.com".to_owned(),
+            sign_in_started: std::sync::Arc::default(),
         };
         let stream = RpchStream::connect(
             Box::new(out),

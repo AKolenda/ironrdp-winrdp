@@ -32,9 +32,11 @@ mod udp;
 use core::fmt;
 use core::fmt::Display;
 use core::pin::Pin;
+use core::sync::atomic::AtomicBool;
 use core::task::Poll;
 use core::time::Duration;
 use std::io;
+use std::sync::Arc;
 
 use futures_util::FutureExt as _;
 use hyper::body::Bytes;
@@ -114,6 +116,11 @@ pub struct GwConnectTarget {
     pub sspi_backend: GwSspiBackend,
 
     pub server: String,
+
+    /// Set once the connection to the gateway is encrypted, before any credentials are presented to it.
+    ///
+    /// A caller that loses patience with a connection attempt can tell from it whether it would abandon a sign-in.
+    pub sign_in_started: Arc<AtomicBool>,
 }
 
 /// The implementation of the security packages that authenticate to the gateway.

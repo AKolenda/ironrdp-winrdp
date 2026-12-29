@@ -63,6 +63,7 @@ struct GwConnectTarget {
     smart_card: Option<GwSmartCardCredentials>,
     sspi_backend: GwSspiBackend,
     server: String,
+    sign_in_started: std::sync::Arc<core::sync::atomic::AtomicBool>,
 }
 
 #[derive(Clone, Copy, Default)]

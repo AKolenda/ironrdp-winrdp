@@ -4,6 +4,7 @@ use core::convert::Infallible;
 use core::fmt;
 use core::net::IpAddr;
 use core::pin::Pin;
+use core::sync::atomic::Ordering;
 use core::task::{Context, Poll};
 use std::collections::BTreeMap;
 
@@ -305,6 +306,7 @@ pub(crate) async fn open_gateway_transport(
         certificate_validation_callback.clone(),
     )
     .await?;
+    target.sign_in_started.store(true, Ordering::Relaxed);
 
     let in_gw_host = gw_host.clone();
     let in_gateway = GatewayEndpoint {
@@ -467,7 +469,14 @@ pub(crate) async fn connect_tcp(
     context: &'static str,
     address: impl tokio::net::ToSocketAddrs,
 ) -> Result<TcpStream, Error> {
-    let stream = TcpStream::connect(address).await.map_err(|e| custom_err!(context, e))?;
+    // The operating system reports a resolver that cannot be reached without a portable error kind.
+    let addresses: Vec<_> = tokio::net::lookup_host(address)
+        .await
+        .map_err(|e| custom_err!(context, std::io::Error::new(std::io::ErrorKind::HostUnreachable, e)))?
+        .collect();
+    let stream = TcpStream::connect(addresses.as_slice())
+        .await
+        .map_err(|e| custom_err!(context, e))?;
     stream
         .set_nodelay(true)
         .map_err(|e| custom_err!("set TCP_NODELAY", e))?;
@@ -972,6 +981,7 @@ pub(crate) async fn open_test_transport(
         smart_card: None,
         sspi_backend: crate::GwSspiBackend::Sspi,
         server: "server.test".to_owned(),
+        sign_in_started: std::sync::Arc::default(),
     };
     let client_addr = "127.0.0.1:0"
         .parse()

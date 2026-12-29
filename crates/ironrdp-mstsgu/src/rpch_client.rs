@@ -66,6 +66,9 @@ impl RpchClient {
             certificate_validation_callback,
         )
         .await?;
+        target
+            .sign_in_started
+            .store(true, core::sync::atomic::Ordering::Relaxed);
         let channel = RpchChannel::open(
             out,
             input,

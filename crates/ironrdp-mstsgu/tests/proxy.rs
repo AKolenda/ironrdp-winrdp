@@ -496,5 +496,6 @@ fn gateway_target(address: core::net::SocketAddr) -> GwConnectTarget {
         smart_card: None,
         sspi_backend: ironrdp_mstsgu::GwSspiBackend::Sspi,
         server: "server.test".to_owned(),
+        sign_in_started: Default::default(),
     }
 }

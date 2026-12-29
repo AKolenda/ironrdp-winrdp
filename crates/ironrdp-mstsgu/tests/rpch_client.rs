@@ -866,5 +866,6 @@ fn gateway_target(port: u16) -> GwConnectTarget {
         smart_card: None,
         sspi_backend: ironrdp_mstsgu::GwSspiBackend::Sspi,
         server: "rdp-server.test".to_owned(),
+        sign_in_started: Default::default(),
     }
 }
