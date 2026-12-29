@@ -72,6 +72,9 @@ pub(crate) struct RttEstimator {
     /// Smoothed RTT. `None` until the first sample is processed.
     srtt: Option<Duration>,
 
+    /// Smallest sample so far: the path without queueing.
+    min_rtt: Option<Duration>,
+
     /// RTT variance (mean deviation).
     /// Initialized to half the first RTT sample per RFC 6298 Section 2.2.
     rttvar: Duration,
@@ -87,6 +90,7 @@ impl RttEstimator {
     pub(crate) fn new() -> Self {
         Self {
             srtt: None,
+            min_rtt: None,
             rttvar: Duration::ZERO,
             rto: INITIAL_RTO,
         }
@@ -102,6 +106,8 @@ impl RttEstimator {
     /// The caller must also not pass samples from retransmitted packets,
     /// per Karn's algorithm (RFC 6298 Section 3).
     pub(crate) fn update(&mut self, rtt: Duration) {
+        self.min_rtt = Some(self.min_rtt.map_or(rtt, |min_rtt| min_rtt.min(rtt)));
+
         match self.srtt {
             None => {
                 // RFC 6298 Section 2.2: First measurement
@@ -149,6 +155,11 @@ impl RttEstimator {
     /// Current smoothed RTT, if any samples have been collected.
     pub(crate) fn srtt(&self) -> Option<Duration> {
         self.srtt
+    }
+
+    /// Smallest RTT sample so far, if any have been collected.
+    pub(crate) fn min_rtt(&self) -> Option<Duration> {
+        self.min_rtt
     }
 
     /// Current RTT variance.

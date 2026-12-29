@@ -4625,8 +4625,9 @@ async fn bootstrap_udp_transport(
     };
     if config.offer_version != ironrdp_rdpeudp::pdu::UdpVersion::V3 {
         // At 180 ms RTT, a 64-packet window with a 1232-byte MTU limits
-        // graphics to about 3.5 Mbit/s. Allow up to 512 packets in flight
-        // toward us. Outbound traffic still follows the peer's window.
+        // graphics to about 3.5 Mbit/s. Start with 512 packets in flight
+        // toward us, which the connection raises further on a long path.
+        // Outbound traffic still follows the peer's window.
         connection.log_window_size = 9;
     }
     bootstrap

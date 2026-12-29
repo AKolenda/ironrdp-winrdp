@@ -31,6 +31,11 @@ pub(crate) trait DatagramIo: Send + Sync + 'static {
     fn peer_addr(&self) -> Option<SocketAddr>;
     fn send<'a>(&'a self, buf: &'a [u8]) -> impl Future<Output = io::Result<usize>> + Send + 'a;
     fn recv<'a>(&'a self, buf: &'a mut [u8]) -> impl Future<Output = io::Result<usize>> + Send + 'a;
+
+    /// Receive a datagram that is already waiting, or fail with [`io::ErrorKind::WouldBlock`].
+    fn try_recv(&self, _buf: &mut [u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::WouldBlock.into())
+    }
 }
 
 #[expect(
@@ -53,6 +58,10 @@ impl DatagramIo for UdpSocket {
     fn recv<'a>(&'a self, buf: &'a mut [u8]) -> impl Future<Output = io::Result<usize>> + Send + 'a {
         async move { UdpSocket::recv(self, buf).await }
     }
+
+    fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        UdpSocket::try_recv(self, buf)
+    }
 }
 
 /// Maximum UDP datagram size we'll attempt to receive.
@@ -60,8 +69,16 @@ impl DatagramIo for UdpSocket {
 /// a full Ethernet jumbo frame for safety.
 const RECV_BUF_SIZE: usize = 9000;
 
+/// How many datagrams the driver takes off the socket before it answers.
+///
+/// Taking everything a burst left waiting empties the socket buffer, which holds only a few hundred datagrams, sooner,
+/// and lets one acknowledgment cover all of them.
+/// The limit keeps writes and timers from waiting behind a steady stream.
+const RECV_BATCH: usize = 32;
+
 /// How many undelivered bytes may pile up in `SharedIo::read_buf` before the
-/// driver stops taking packets off the socket.
+/// driver stops taking packets off the socket, unless the connection's receive
+/// window is larger.
 ///
 /// Nothing else bounds it. The receive window limits how much the peer may
 /// have in flight, but the driver drains that window into `read_buf` on every
@@ -194,7 +211,7 @@ impl<S: DatagramIo> Driver<S> {
             // guards, so fairness between them is moot either way.
             tokio::select! {
                 // Branch 0: the consumer caught up, so go round again and read.
-                _ = ReadBufDrained::new(&self.shared), if !has_room => {
+                _ = ReadBufDrained::new(&self.shared, self.read_buf_limit()), if !has_room => {
                     trace!("Read buffer drained, resuming socket reads");
                 }
 
@@ -206,26 +223,8 @@ impl<S: DatagramIo> Driver<S> {
                         Err(error) if self.retry_path_error(&error) => continue,
                         Err(error) => return Err(DriverError::socket("receive datagram", error)),
                     };
-                    trace!(len = n, "Received datagram");
-                    let now = self.clock.now();
-
-                    // handle_datagram takes &mut [u8] for in-place prefix byte swap
-                    match self.conn.handle_datagram(&mut self.recv_buf[..n], now) {
-                        Ok(()) => self.path_errors = 0,
-                        // One datagram the state machine cannot make sense of
-                        // is not grounds for tearing down the connection. UDP
-                        // delivers whatever arrives at the socket, including
-                        // corruption and anything an off-path sender puts
-                        // there, and a peer whose retransmitted handshake
-                        // datagram lands late produces this too. Drop it and
-                        // carry on; a genuinely dead connection still closes
-                        // on the idle timeout.
-                        Err(error) if is_droppable(&error) => {
-                            debug!(%error, len = n, "Dropped unusable datagram");
-                        }
-
-                        Err(error) => return Err(DriverError::rdpeudp("handle datagram", error)),
-                    }
+                    self.handle_datagram(n)?;
+                    self.handle_waiting_datagrams()?;
 
                     self.drain_transmits().await?;
                     self.drain_events();
@@ -301,14 +300,65 @@ impl<S: DatagramIo> Driver<S> {
         }
     }
 
-    /// Whether `read_buf` is under its high-water mark.
+    /// Pass the first `len` bytes of `recv_buf` to the state machine.
+    fn handle_datagram(&mut self, len: usize) -> Result<(), DriverError> {
+        trace!(len, "Received datagram");
+        let now = self.clock.now();
+
+        // handle_datagram takes &mut [u8] for in-place prefix byte swap
+        match self.conn.handle_datagram(&mut self.recv_buf[..len], now) {
+            Ok(()) => self.path_errors = 0,
+            // One datagram the state machine cannot make sense of
+            // is not grounds for tearing down the connection. UDP
+            // delivers whatever arrives at the socket, including
+            // corruption and anything an off-path sender puts
+            // there, and a peer whose retransmitted handshake
+            // datagram lands late produces this too. Drop it and
+            // carry on; a genuinely dead connection still closes
+            // on the idle timeout.
+            Err(error) if is_droppable(&error) => {
+                debug!(%error, len, "Dropped unusable datagram");
+            }
+
+            Err(error) => return Err(DriverError::rdpeudp("handle datagram", error)),
+        }
+
+        Ok(())
+    }
+
+    /// Handle datagrams that arrived with the one just handled.
+    fn handle_waiting_datagrams(&mut self) -> Result<(), DriverError> {
+        // The handshake exchanges single datagrams, each of which has to be answered.
+        if !self.connected_signaled {
+            return Ok(());
+        }
+
+        for _ in 1..RECV_BATCH {
+            match self.socket.try_recv(&mut self.recv_buf) {
+                Ok(len) => self.handle_datagram(len)?,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if self.lost_on_the_path(&error) => break,
+                Err(error) if self.retry_path_error(&error) => {}
+                Err(error) => return Err(DriverError::socket("receive datagram", error)),
+            }
+        }
+
+        Ok(())
+    }
+
+    /// How many bytes `read_buf` may hold before the driver stops reading the socket.
+    fn read_buf_limit(&self) -> usize {
+        self.conn.receive_window_bytes().max(READ_BUF_HIGH_WATER)
+    }
+
+    /// Whether `read_buf` is under its limit.
     ///
     /// A poisoned lock means the stream side is gone, in which case there is
     /// no reason to keep throttling; the loop will notice and exit.
     fn read_buf_has_room(&self) -> bool {
         self.shared
             .lock()
-            .map_or(true, |shared| shared.read_buf.len() < READ_BUF_HIGH_WATER)
+            .map_or(true, |shared| shared.read_buf.len() < self.read_buf_limit())
     }
 
     /// Whether `error` says that a datagram found no route, as while Wi-Fi is down or roaming.
@@ -356,6 +406,11 @@ impl<S: DatagramIo> Driver<S> {
 
     /// Send all pending transmits to the UDP socket.
     async fn drain_transmits(&mut self) -> Result<(), DriverError> {
+        if let Ok(shared) = self.shared.lock() {
+            self.conn
+                .set_receive_room(self.read_buf_limit().saturating_sub(shared.read_buf.len()));
+        }
+
         let now = self.clock.now();
         while let Some(transmit) = self.conn.poll_transmit(now) {
             // `RdpeudpConnection` never hands back a V1Datagram once
@@ -468,6 +523,7 @@ impl<S: DatagramIo> Drop for Driver<S> {
                 duplicates = stats.duplicates,
                 out_of_order = stats.out_of_order,
                 window_drops = stats.window_drops,
+                largest_receive_window = stats.largest_receive_window,
                 data_out = stats.data_out,
                 retransmits = stats.retransmits,
                 srtt_ms = stats.srtt_ms,
@@ -494,15 +550,17 @@ impl<S: DatagramIo> Drop for Driver<S> {
 /// the stream is shut down.
 ///
 /// Cancel-safe: only registers a waker, no side effects on drop.
-/// Resolves once `read_buf` has fallen back under its high-water mark.
+/// Resolves once `read_buf` has fallen back under `limit`.
 struct ReadBufDrained {
     shared: Arc<Mutex<SharedIo>>,
+    limit: usize,
 }
 
 impl ReadBufDrained {
-    fn new(shared: &Arc<Mutex<SharedIo>>) -> Self {
+    fn new(shared: &Arc<Mutex<SharedIo>>, limit: usize) -> Self {
         Self {
             shared: Arc::clone(shared),
+            limit,
         }
     }
 }
@@ -515,7 +573,7 @@ impl Future for ReadBufDrained {
             return Poll::Ready(());
         };
 
-        if shared.read_buf.len() < READ_BUF_HIGH_WATER || shared.closed {
+        if shared.read_buf.len() < self.limit || shared.closed {
             return Poll::Ready(());
         }
 
@@ -631,6 +689,11 @@ mod tests {
     /// aren't importable from another crate's inline unit tests. If the
     /// handshake sequence changes there, update it here too.
     fn established_client_connection() -> RdpeudpConnection {
+        established_connections().0
+    }
+
+    /// The client of [`established_client_connection`] and the server it finished the handshake with.
+    fn established_connections() -> (RdpeudpConnection, RdpeudpConnection) {
         let t = ironrdp_rdpeudp::MonotonicInstant::from_millis(0);
 
         let mut client = RdpeudpConnection::connect(test_connection_config(), t).expect("connect");
@@ -648,7 +711,13 @@ mod tests {
         while client.poll_event().is_some() {}
 
         assert!(client.is_established(), "test setup: client should be established");
-        client
+
+        let mut final_ack = client.poll_transmit(handshake_rtt).expect("final ACK").contents;
+        server
+            .handle_datagram(&mut final_ack, handshake_rtt)
+            .expect("handle final ACK");
+        while server.poll_event().is_some() {}
+        (client, server)
     }
 
     /// Bind two UDP sockets on localhost and connect them to each other, for
@@ -797,6 +866,102 @@ mod tests {
         .expect("the data was sent again");
     }
 
+    /// A link on which a burst of datagrams is already waiting when the driver first reads.
+    struct BurstLink {
+        waiting: Mutex<std::collections::VecDeque<Vec<u8>>>,
+        /// What a read finds once the burst is taken.
+        after: io::ErrorKind,
+        sent: Arc<core::sync::atomic::AtomicUsize>,
+    }
+
+    impl DatagramIo for BurstLink {
+        fn local_addr(&self) -> Option<SocketAddr> {
+            None
+        }
+
+        fn peer_addr(&self) -> Option<SocketAddr> {
+            None
+        }
+
+        async fn send(&self, buf: &[u8]) -> io::Result<usize> {
+            self.sent.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            Ok(buf.len())
+        }
+
+        async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.try_recv(buf) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => core::future::pending().await,
+                result => result,
+            }
+        }
+
+        fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+            let datagram = self.waiting.lock().unwrap().pop_front().ok_or(self.after)?;
+            buf[..datagram.len()].copy_from_slice(&datagram);
+            Ok(datagram.len())
+        }
+    }
+
+    /// A driver past its handshake with `packets` data packets waiting, and its count of sent datagrams.
+    fn driver_with_burst(
+        packets: u8,
+        after: io::ErrorKind,
+    ) -> (Driver<BurstLink>, Arc<core::sync::atomic::AtomicUsize>) {
+        let now = ironrdp_rdpeudp::MonotonicInstant::from_millis(50);
+        let (client, mut server) = established_connections();
+        for packet in 0..packets {
+            server.send(vec![packet]).expect("queue data");
+        }
+        let waiting = core::iter::from_fn(|| server.poll_transmit(now))
+            .map(|transmit| transmit.contents)
+            .collect();
+        let sent = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let link = BurstLink {
+            waiting: Mutex::new(waiting),
+            after,
+            sent: Arc::clone(&sent),
+        };
+        let mut driver = Driver::new(
+            link,
+            client,
+            Arc::new(Mutex::new(SharedIo::new())),
+            Arc::new(Notify::new()),
+        );
+        driver.connected_signaled = true;
+        (driver, sent)
+    }
+
+    #[tokio::test]
+    async fn a_waiting_burst_is_delivered_in_order_with_one_acknowledgment() {
+        let (mut driver, sent) = driver_with_burst(8, io::ErrorKind::WouldBlock);
+        let shared = Arc::clone(&driver.shared);
+        tokio::time::timeout(Duration::from_millis(200), driver.run_to_completion())
+            .await
+            .expect_err("the connection stays open");
+        assert_eq!(*shared.lock().unwrap().read_buf, [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(sent.load(core::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    // oracle: mutant that only treats a missing route as lost datagrams outside of a burst
+    #[tokio::test]
+    async fn an_outage_noticed_while_taking_a_burst_only_loses_datagrams() {
+        let (mut driver, _) = driver_with_burst(2, io::ErrorKind::HostUnreachable);
+        driver
+            .handle_waiting_datagrams()
+            .expect("a missing route says nothing about the peer");
+    }
+
+    // oracle: the socket reports an ICMP error to one read only, so one met while taking a burst has to count like
+    // any other.
+    #[tokio::test]
+    async fn a_broken_path_is_noticed_while_taking_a_burst() {
+        let (mut driver, _) = driver_with_burst(2, io::ErrorKind::ConnectionRefused);
+        tokio::time::timeout(Duration::from_secs(5), driver.run_to_completion())
+            .await
+            .expect("the driver must not spin on the error")
+            .expect_err("persistent outage");
+    }
+
     #[tokio::test]
     async fn driver_sends_initial_syn() {
         // Bind two UDP sockets on localhost to simulate client/server
@@ -859,7 +1024,7 @@ mod tests {
         // Park on the resume future, then let a reader take the bytes out.
         let waiter = tokio::spawn({
             let shared = Arc::clone(&shared);
-            async move { ReadBufDrained::new(&shared).await }
+            async move { ReadBufDrained::new(&shared, READ_BUF_HIGH_WATER).await }
         });
 
         tokio::task::yield_now().await;
