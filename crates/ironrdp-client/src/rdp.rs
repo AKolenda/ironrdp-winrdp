@@ -4662,9 +4662,8 @@ async fn bootstrap_udp_transport(
     };
     if config.offer_version != ironrdp_rdpeudp::pdu::UdpVersion::V3 {
         // At 180 ms RTT, a 64-packet window with a 1232-byte MTU limits
-        // graphics to about 3.5 Mbit/s. Start with 512 packets in flight
-        // toward us, which the connection raises further on a long path.
-        // Outbound traffic still follows the peer's window.
+        // graphics to about 3.5 Mbit/s. Allow up to 512 packets in flight
+        // toward us. Outbound traffic still follows the peer's window.
         connection.log_window_size = 9;
     }
     bootstrap
@@ -6695,7 +6694,7 @@ async fn active_session(
     connection_result: ConnectionResult,
     #[cfg(feature = "udp")] mut udp_tunnel: UdpTunnel,
     #[cfg(not(feature = "udp"))] _udp_tunnel: UdpTunnel,
-    mut link: Option<DeadLink>,
+    link: Option<DeadLink>,
     initial_rail_execute: Option<ExecutePdu>,
     output_event_sender: &crate::output_channel::OutputEventSender,
     framebuffer: Option<&SharedFramebuffer>,
@@ -6855,11 +6854,12 @@ async fn active_session(
     #[cfg(any(feature = "tsmf", feature = "mmr"))]
     let mut media_redirection = crate::media_redirection::MediaRedirection::default();
 
+    // Restore normal timeouts once a resumed connection is active.
+    if let Some(mut link) = link {
+        link.restore_patient();
+    }
+
     let disconnect_reason = 'outer: loop {
-        // The cleanup timer runs this at least every five seconds.
-        if let Some(link) = &mut link {
-            link.update(auto_reconnect_cookie.is_some());
-        }
         let shutting_down = graceful_shutdown_sent && initial_outputs.is_none();
         let framebuffer_size = (image.width(), image.height());
         let resize_deadline = resize_queue.deadline();
@@ -6941,12 +6941,6 @@ async fn active_session(
         // The graphics thread painted before the image came into use, and the next graphics go to the image.
         let overdue_graphics = graphics.filter(|graphics| graphics.overdue());
         let has_room = graphics.is_none_or(GraphicsThread::has_room);
-        if !has_room {
-            // The client stopped reading, so the server has not fallen silent.
-            if let Some(link) = &mut link {
-                link.heard();
-            }
-        }
         let buffered_udp_iteration =
             if overdue_graphics.is_none() && initial_outputs.is_none() && active_stage.reliable_udp_dvc_tunnel_in_use()
             {
@@ -7041,9 +7035,6 @@ async fn active_session(
                         }
                     };
                     trace!(?action, frame_length = payload.len(), "Frame received");
-                    if let Some(link) = &mut link {
-                        link.heard();
-                    }
                     let processing_started = Instant::now();
                     let mut outputs =
                         active_stage.process(&mut image, action, &payload, reader.last_read_at())?;
@@ -7100,9 +7091,6 @@ async fn active_session(
                         core::future::pending::<Option<Vec<u8>>>().await
                     }
                 }, if !defer_read && has_room => {
-                    if let Some(link) = &mut link {
-                        link.heard();
-                    }
                     match udp_payload {
                     None => {
                         if active_stage.reliable_udp_dvc_tunnel_in_use() {
@@ -8008,13 +7996,8 @@ async fn active_session(
                     };
                     // What the channel sent before Soft-Sync moved it must arrive first.
                     if let Some(id) = channel_before_tunnel.take() {
-                        let Some(result) = complete_send(
-                            writer.finish_channel(id),
-                            &mut link,
-                            close_receiver,
-                            graceful_close_receiver,
-                        )
-                        .await
+                        let Some(result) =
+                            complete_send(writer.finish_channel(id), close_receiver, graceful_close_receiver).await
                         else {
                             return Ok(RdpControlFlow::TerminatedGracefully(
                                 GracefulDisconnectReason::UserInitiated,
@@ -8035,13 +8018,8 @@ async fn active_session(
                         let payload = message
                             .encode_unframed_pdu()
                             .map_err(|error| ironrdp_session::custom_err!("encode tunneled DVC message", error))?;
-                        let Some(result) = complete_send(
-                            transport.send(payload),
-                            &mut link,
-                            close_receiver,
-                            graceful_close_receiver,
-                        )
-                        .await
+                        let Some(result) =
+                            complete_send(transport.send(payload), close_receiver, graceful_close_receiver).await
                         else {
                             return Ok(RdpControlFlow::TerminatedGracefully(
                                 GracefulDisconnectReason::UserInitiated,
@@ -8121,8 +8099,7 @@ async fn active_session(
                     return Ok(RdpControlFlow::ServerRedirection(redirection));
                 }
                 ActiveStageOutput::ResponseFrame(frame) => {
-                    let Some(result) =
-                        complete_send(writer.send(frame), &mut link, close_receiver, graceful_close_receiver).await
+                    let Some(result) = complete_send(writer.send(frame), close_receiver, graceful_close_receiver).await
                     else {
                         return Ok(RdpControlFlow::TerminatedGracefully(
                             GracefulDisconnectReason::UserInitiated,
@@ -8347,8 +8324,7 @@ async fn active_session(
 
                         for frame in redraw_frames {
                             let Some(result) =
-                                complete_send(writer.send(frame), &mut link, close_receiver, graceful_close_receiver)
-                                    .await
+                                complete_send(writer.send(frame), close_receiver, graceful_close_receiver).await
                             else {
                                 return Ok(RdpControlFlow::TerminatedGracefully(
                                     GracefulDisconnectReason::UserInitiated,
@@ -8458,7 +8434,6 @@ async fn active_session(
                         if written.size().is_some() {
                             let Some(result) = complete_send(
                                 writer.send(buf.filled().to_vec()),
-                                &mut link,
                                 close_receiver,
                                 graceful_close_receiver,
                             )
@@ -8569,13 +8544,9 @@ async fn active_session(
                                     None => Vec::new(),
                                 };
                                 if !frame.is_empty() {
-                                    let Some(result) = complete_send(
-                                        writer.send(frame),
-                                        &mut link,
-                                        close_receiver,
-                                        graceful_close_receiver,
-                                    )
-                                    .await
+                                    let Some(result) =
+                                        complete_send(writer.send(frame), close_receiver, graceful_close_receiver)
+                                            .await
                                     else {
                                         return Ok(RdpControlFlow::TerminatedGracefully(
                                             GracefulDisconnectReason::UserInitiated,
@@ -8634,7 +8605,7 @@ async fn active_session(
                     {
                         let frame = active_stage.encode_multitransport_response(&response)?;
                         let Some(result) =
-                            complete_send(writer.send(frame), &mut link, close_receiver, graceful_close_receiver).await
+                            complete_send(writer.send(frame), close_receiver, graceful_close_receiver).await
                         else {
                             return Ok(RdpControlFlow::TerminatedGracefully(
                                 GracefulDisconnectReason::UserInitiated,
@@ -8910,13 +8881,9 @@ async fn active_session(
                             };
                             // What the channel sent before Soft-Sync moved it must arrive first.
                             if let Some(id) = channel_before_tunnel.take() {
-                                let Some(result) = complete_send(
-                                    writer.finish_channel(id),
-                                    &mut link,
-                                    close_receiver,
-                                    graceful_close_receiver,
-                                )
-                                .await
+                                let Some(result) =
+                                    complete_send(writer.finish_channel(id), close_receiver, graceful_close_receiver)
+                                        .await
                                 else {
                                     return Ok(RdpControlFlow::TerminatedGracefully(
                                         GracefulDisconnectReason::UserInitiated,
@@ -8937,13 +8904,9 @@ async fn active_session(
                                 let payload = message
                                     .encode_unframed_pdu()
                                     .map_err(|error| ironrdp_session::custom_err!("encode tunneled resize", error))?;
-                                let Some(result) = complete_send(
-                                    transport.send(payload),
-                                    &mut link,
-                                    close_receiver,
-                                    graceful_close_receiver,
-                                )
-                                .await
+                                let Some(result) =
+                                    complete_send(transport.send(payload), close_receiver, graceful_close_receiver)
+                                        .await
                                 else {
                                     return Ok(RdpControlFlow::TerminatedGracefully(
                                         GracefulDisconnectReason::UserInitiated,
@@ -8963,13 +8926,8 @@ async fn active_session(
                         }
                     } else {
                         let response_frame = active_stage.encode_dvc_messages(messages)?;
-                        let Some(result) = complete_send(
-                            writer.send(response_frame),
-                            &mut link,
-                            close_receiver,
-                            graceful_close_receiver,
-                        )
-                        .await
+                        let Some(result) =
+                            complete_send(writer.send(response_frame), close_receiver, graceful_close_receiver).await
                         else {
                             return Ok(RdpControlFlow::TerminatedGracefully(
                                 GracefulDisconnectReason::UserInitiated,
@@ -9022,16 +8980,12 @@ fn terminated(active_stage: &mut ActiveStage, reason: GracefulDisconnectReason) 
 /// How long a send may go on waiting once the user asked to close the session.
 const CLOSING_SEND_LIMIT: Duration = Duration::from_secs(2);
 
-/// Waits for `send` while still noticing that the connection died and that the user closes the session.
-///
-/// A connection accepts data only as fast as the server acknowledges it, so on a dead one a send waits until the
-/// operating system gives the connection up.
+/// Waits for `send` while still noticing that the user closes the session.
 ///
 /// Returns `None` when the user closed the session first.
 /// That can leave a PDU half sent, so the connection cannot be used any further.
 async fn complete_send<E>(
     send: impl Future<Output = Result<(), E>>,
-    link: &mut Option<DeadLink>,
     close_receiver: &mut watch::Receiver<bool>,
     graceful_close_receiver: &watch::Receiver<bool>,
 ) -> Option<Result<(), E>> {
@@ -9043,20 +8997,11 @@ async fn complete_send<E>(
         }
         tokio::time::sleep(CLOSING_SEND_LIMIT).await;
     };
-    let watched = async {
-        loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            if let Some(link) = link {
-                link.update_without_reading();
-            }
-        }
-    };
     let send = async {
         tokio::select! {
             biased;
             result = send => Some(result),
             () = abandoned => None,
-            never = watched => never,
         }
     };
     cancelable_operation(send, close_receiver).await.flatten()
@@ -10446,7 +10391,6 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_send_that_waits_ends_with_the_session() {
         let start = tokio::time::Instant::now();
-        let mut link = None;
         let (close, mut close_receiver) = watch::channel(false);
         let (graceful_close, graceful_close_receiver) = watch::channel(false);
         let stuck = || core::future::pending::<io::Result<()>>();
@@ -10459,18 +10403,18 @@ mod tests {
             graceful_close.send(true).unwrap();
         };
         let (sent, ()) = tokio::join!(
-            complete_send(slow, &mut link, &mut close_receiver, &graceful_close_receiver),
+            complete_send(slow, &mut close_receiver, &graceful_close_receiver),
             closing
         );
         assert!(matches!(sent, Some(Ok(()))));
 
-        let sent = complete_send(stuck(), &mut link, &mut close_receiver, &graceful_close_receiver).await;
+        let sent = complete_send(stuck(), &mut close_receiver, &graceful_close_receiver).await;
         assert!(sent.is_none());
         assert!(start.elapsed() < Duration::from_secs(5));
 
         close.send(true).unwrap();
         let before = tokio::time::Instant::now();
-        let sent = complete_send(stuck(), &mut link, &mut close_receiver, &graceful_close_receiver).await;
+        let sent = complete_send(stuck(), &mut close_receiver, &graceful_close_receiver).await;
         assert!(sent.is_none());
         assert_eq!(before.elapsed(), Duration::ZERO);
     }

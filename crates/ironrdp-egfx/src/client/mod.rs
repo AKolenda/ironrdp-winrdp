@@ -524,6 +524,8 @@ pub struct GraphicsPipelineClient {
     rfx_tiles: RfxTileDecoder,
     /// Codecs the server has used, each logged the first time.
     codecs_seen: Vec<Codec1Type>,
+    /// Whether the server has sent a RemoteFX Progressive (`WireToSurface2`) frame yet.
+    progressive_seen: bool,
     /// Lifetime decode failures, used to throttle diagnostics.
     dropped_updates: u64,
 
@@ -614,6 +616,7 @@ impl GraphicsPipelineClient {
             rfx_decoder: RfxMessageDecoder::new(),
             rfx_tiles: RfxTileDecoder::new(),
             codecs_seen: Vec::new(),
+            progressive_seen: false,
             dropped_updates: 0,
             decompressor: zgfx::Decompressor::new(),
             decompressed_buffer: Vec::new(),
@@ -1606,6 +1609,10 @@ impl GraphicsPipelineClient {
     /// Decode RemoteFX Progressive bitmap data, applying each decoded tile to the
     /// persistent surface before delivering the same RGBA update to the handler.
     fn handle_wire_to_surface2(&mut self, pdu: WireToSurface2Pdu) -> PduResult<()> {
+        if !self.progressive_seen {
+            info!(codec = "RfxProgressive", "The server started to use a graphics codec");
+            self.progressive_seen = true;
+        }
         let surface = self
             .surfaces
             .get(&pdu.surface_id)
