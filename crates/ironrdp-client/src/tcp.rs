@@ -1,5 +1,4 @@
 //! Direct TCP transport for keyboard, pointer, display and control traffic.
-use core::mem::MaybeUninit;
 use core::net::SocketAddr;
 use core::time::Duration;
 use std::io;
@@ -8,7 +7,6 @@ use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
 use socket2::{SockRef, Socket, TcpKeepalive};
 use tokio::net::TcpStream;
-use tokio::time::Instant;
 use tracing::warn;
 
 // Even when graphics are flowing over UDP the main connection can be
@@ -41,14 +39,6 @@ const PATIENT: Limits = Limits {
     interval: 10,
     retries: 3,
     give_up: 60,
-};
-
-/// For an established connection that has gone silent and whose session can be resumed.
-const IMPATIENT: Limits = Limits {
-    idle: 5,
-    interval: 2,
-    retries: 10,
-    give_up: 25,
 };
 
 /// For a connection that is to resume a session, until it has.
@@ -86,22 +76,15 @@ impl Limits {
     }
 }
 
-/// How long nothing may arrive from the server before [`DeadLink`] shortens the wait for an answer.
-const SILENCE: Duration = Duration::from_secs(10);
-
-/// Gives a silent connection up sooner while its session could be resumed on a new one.
+/// Shortens socket timeouts while a reconnect attempt is establishing, then restores
+/// [`PATIENT`] limits once the session is active.
 ///
-/// A connection that still delivers data keeps the limits of [`interactive_tcp`], however many packets it loses: the
-/// operating system counts the time since its oldest retransmission, which a lossy link can exceed while it works.
+/// Established sessions always keep [`PATIENT`] limits so a lossy but working link is not
+/// prematurely torn down and forced into a full reconnect cycle.
 pub(crate) struct DeadLink {
     /// A second handle to the socket, because the stream itself is type-erased by the time the session runs.
     socket: Socket,
     limits: Limits,
-    /// Whether the session could be resumed on a new connection.
-    resumable: bool,
-    last_heard: Instant,
-    /// What the socket held at the last look, when the session was not reading.
-    unread: usize,
 }
 
 impl DeadLink {
@@ -115,49 +98,14 @@ impl DeadLink {
         if resuming {
             limits.apply(&socket);
         }
-        Some(Self {
-            socket,
-            limits,
-            resumable: false,
-            last_heard: Instant::now(),
-            unread: 0,
-        })
+        Some(Self { socket, limits })
     }
 
-    /// Notes that something arrived from the server, over any transport, or that nothing could be read.
-    pub(crate) fn heard(&mut self) {
-        self.last_heard = Instant::now();
-    }
-
-    /// Applies the limits for how long the server has been silent. Sessions call this every few seconds.
-    pub(crate) fn update(&mut self, resumable: bool) {
-        self.resumable = resumable;
-        self.unread = 0;
-        self.apply_limits();
-    }
-
-    /// Does what [`Self::update`] does while the session waits to send and reads nothing.
-    ///
-    /// More data in the socket than before means that the server is still there.
-    pub(crate) fn update_without_reading(&mut self) {
-        let mut buffer = [MaybeUninit::uninit(); 8 * 1024];
-        let unread = self.socket.peek(&mut buffer).unwrap_or(0);
-        if unread == buffer.len() || self.unread < unread {
-            self.heard();
-        }
-        self.unread = unread;
-        self.apply_limits();
-    }
-
-    fn apply_limits(&mut self) {
-        let limits = if self.resumable && SILENCE <= self.last_heard.elapsed() {
-            IMPATIENT
-        } else {
-            PATIENT
-        };
-        if self.limits != limits {
-            self.limits = limits;
-            limits.apply(&self.socket);
+    /// Restores [`PATIENT`] socket timeouts once a resumed connection is active.
+    pub(crate) fn restore_patient(&mut self) {
+        if self.limits != PATIENT {
+            self.limits = PATIENT;
+            PATIENT.apply(&self.socket);
         }
     }
 }
@@ -251,7 +199,7 @@ mod tests {
     use core::cell::Cell;
     use core::future::pending;
 
-    use tokio::time::sleep;
+    use tokio::time::{Instant, sleep};
 
     use super::*;
 
@@ -351,43 +299,25 @@ mod tests {
         assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
     }
 
-    // oracle: mutant that shortens the limits of a session that cannot be resumed, or of a link that still delivers data
+    // oracle: mutant that leaves shortened reconnect timeouts active after resuming, or tightens a fresh connection
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
-    async fn only_a_silent_connection_of_a_resumable_session_is_given_up_early() {
+    async fn resuming_connection_uses_shorter_timeout_until_active() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let stream = connect_tcp(&address, None).await.unwrap();
-        let (mut server, _) = listener.accept().await.unwrap();
-        tokio::time::pause();
+        let _server = listener.accept().await.unwrap();
         let limit = || SockRef::from(&stream).tcp_user_timeout().unwrap().unwrap();
         let patient = limit();
-        let mut link = DeadLink::watch(&stream, false).unwrap();
 
-        tokio::time::advance(SILENCE).await;
-        link.update(false);
-        assert_eq!(limit(), patient, "without a cookie");
-        link.update(true);
-        assert!(limit() < patient, "in silence");
-        link.heard();
-        link.update(true);
-        assert_eq!(limit(), patient, "while data arrives");
+        let mut fresh = DeadLink::watch(&stream, false).unwrap();
+        assert_eq!(limit(), patient, "fresh connection starts patient");
+        fresh.restore_patient();
+        assert_eq!(limit(), patient, "fresh connection stays patient");
 
-        // While a send waits, nothing reads what arrives.
-        tokio::time::advance(SILENCE).await;
-        link.update_without_reading();
-        assert!(limit() < patient, "in silence while sending");
-        tokio::io::AsyncWriteExt::write_all(&mut server, b"more").await.unwrap();
-        stream.readable().await.unwrap();
-        link.update_without_reading();
-        assert_eq!(limit(), patient, "while data arrives unread");
-        tokio::time::advance(SILENCE).await;
-        link.update_without_reading();
-        assert!(limit() < patient, "in silence after unread data");
-
-        let mut link = DeadLink::watch(&stream, true).unwrap();
+        let mut resuming = DeadLink::watch(&stream, true).unwrap();
         assert!(limit() < patient, "while resuming");
-        link.update(true);
+        resuming.restore_patient();
         assert_eq!(limit(), patient, "once resumed");
     }
 }
