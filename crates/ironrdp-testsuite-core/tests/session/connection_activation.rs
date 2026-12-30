@@ -1264,3 +1264,52 @@ fn cache_bitmap_rev3_is_not_advertised_with_nscodec_under_another_id() {
 fn cache_bitmap_rev3_is_not_advertised_without_drawing_orders() {
     assert!(!advertises_cache_bitmap_rev3(false, Vec::new()));
 }
+
+// oracle: spec MS-RDPBCGR §2.2.7.1.1 and §5.5 (Windows issues a Server Auto-Reconnect Cookie only when the client
+// advertises AUTORECONNECT_SUPPORTED in Client Confirm Active)
+#[test]
+fn client_confirm_active_mirrors_autoreconnect_supported() {
+    use ironrdp_core::decode;
+    use ironrdp_pdu::mcs::SendDataRequest;
+    use ironrdp_pdu::rdp::capability_sets::{CapabilitySet, GeneralExtraFlags};
+    use ironrdp_pdu::rdp::headers::ShareControlHeader;
+    use ironrdp_pdu::x224::X224;
+
+    let general_flags = |server_autoreconnect: bool| {
+        let mut demand_active = SERVER_DEMAND_ACTIVE.clone();
+        for cap in &mut demand_active.pdu.capability_sets {
+            if let CapabilitySet::General(general) = cap {
+                general
+                    .extra_flags
+                    .set(GeneralExtraFlags::AUTORECONNECT_SUPPORTED, server_autoreconnect);
+            }
+        }
+        let mut seq = ConnectionActivationSequence::new(test_config(), IO_CHANNEL_ID, USER_CHANNEL_ID);
+        let mut output = WriteBuf::new();
+        let frame = encode_server_share_control(ShareControlPdu::ServerDemandActive(demand_active));
+        seq.step(&frame, None, &mut output).unwrap();
+        let request = decode::<X224<SendDataRequest<'_>>>(output.filled()).unwrap().0;
+        let header = decode::<ShareControlHeader>(&request.user_data).unwrap();
+        let ShareControlPdu::ClientConfirmActive(confirm) = header.share_control_pdu else {
+            panic!("expected a Confirm Active PDU");
+        };
+        confirm
+            .pdu
+            .capability_sets
+            .into_iter()
+            .find_map(|cap| match cap {
+                CapabilitySet::General(general) => Some(general.extra_flags),
+                _ => None,
+            })
+            .expect("ClientConfirmActive includes General capability set")
+    };
+
+    assert!(
+        general_flags(true).contains(GeneralExtraFlags::AUTORECONNECT_SUPPORTED),
+        "must advertise AUTORECONNECT_SUPPORTED when offered by server"
+    );
+    assert!(
+        !general_flags(false).contains(GeneralExtraFlags::AUTORECONNECT_SUPPORTED),
+        "must not advertise AUTORECONNECT_SUPPORTED when server omits it"
+    );
+}

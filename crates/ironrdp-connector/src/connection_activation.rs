@@ -403,22 +403,24 @@ impl ConnectionActivationSequence {
                     &capability_sets,
                 );
 
-                let (refresh_rect_support, suppress_output_support, salted_checksum) = capability_sets
-                    .iter()
-                    .find_map(|capability_set| {
-                        let CapabilitySet::General(general) = capability_set else {
-                            return None;
-                        };
-                        if general.protocol_version != rdp::capability_sets::PROTOCOL_VER {
-                            warn!(version = general.protocol_version, "Unexpected protocol version");
-                        }
-                        Some((
-                            general.refresh_rect_support,
-                            general.suppress_output_support,
-                            general.extra_flags.contains(GeneralExtraFlags::ENC_SALTED_CHECKSUM),
-                        ))
-                    })
-                    .unwrap_or_default();
+                let (refresh_rect_support, suppress_output_support, salted_checksum, autoreconnect_supported) =
+                    capability_sets
+                        .iter()
+                        .find_map(|capability_set| {
+                            let CapabilitySet::General(general) = capability_set else {
+                                return None;
+                            };
+                            if general.protocol_version != rdp::capability_sets::PROTOCOL_VER {
+                                warn!(version = general.protocol_version, "Unexpected protocol version");
+                            }
+                            Some((
+                                general.refresh_rect_support,
+                                general.suppress_output_support,
+                                general.extra_flags.contains(GeneralExtraFlags::ENC_SALTED_CHECKSUM),
+                                general.extra_flags.contains(GeneralExtraFlags::AUTORECONNECT_SUPPORTED),
+                            ))
+                        })
+                        .unwrap_or_default();
 
                 // Keep the server's Input capability flags so the session layer can tell whether
                 // fast-path input was negotiated: per [MS-RDPBCGR] 2.2.8.1.2, the client MUST NOT
@@ -506,6 +508,7 @@ impl ConnectionActivationSequence {
                         desktop_size,
                         window_list,
                         self.salted_checksum,
+                        autoreconnect_supported,
                     )?);
 
                 debug!(message = ?client_confirm_active, "Send");
@@ -778,6 +781,7 @@ fn create_client_confirm_active(
     desktop_size: DesktopSize,
     window_list: Option<WindowList>,
     salted_checksum: bool,
+    autoreconnect_supported: bool,
 ) -> ConnectorResult<rdp::capability_sets::ClientConfirmActive> {
     use ironrdp_pdu::rdp::capability_sets::{
         Bitmap, BitmapDrawingFlags, ClientConfirmActive, CmdFlags, DemandActive, FrameAcknowledge, General, Input,
@@ -818,10 +822,13 @@ fn create_client_confirm_active(
     let enable_surface_commands = bitmap_codecs.as_ref().is_some_and(|codecs| !codecs.0.is_empty());
 
     // Windows Server 2012 completes logon but sends no graphics without LONG_CREDENTIALS_SUPPORTED.
+    // Windows only issues a Server Auto-Reconnect Cookie when the client advertises AUTORECONNECT_SUPPORTED
+    // ([MS-RDPBCGR] 2.2.7.1.1 and 5.5).
     let mut extra_flags = GeneralExtraFlags::FASTPATH_OUTPUT_SUPPORTED
         | GeneralExtraFlags::NO_BITMAP_COMPRESSION_HDR
         | GeneralExtraFlags::LONG_CREDENTIALS_SUPPORTED;
     extra_flags.set(GeneralExtraFlags::ENC_SALTED_CHECKSUM, salted_checksum);
+    extra_flags.set(GeneralExtraFlags::AUTORECONNECT_SUPPORTED, autoreconnect_supported);
     server_capability_sets.extend_from_slice(&[
         CapabilitySet::General(General {
             major_platform_type: config.platform,
@@ -1231,6 +1238,7 @@ mod tests {
             },
             None,
             false,
+            false,
         )
         .unwrap();
 
@@ -1264,6 +1272,7 @@ mod tests {
                     height: 768,
                 },
                 None,
+                false,
                 false,
             )
             .unwrap();
@@ -1314,6 +1323,7 @@ mod tests {
                 height: 768,
             },
             None,
+            false,
             false,
         )
         .unwrap();
