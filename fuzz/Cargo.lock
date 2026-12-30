@@ -739,6 +739,7 @@ dependencies = [
  "bit_field",
  "bitflags",
  "bitvec",
+ "bytemuck",
  "byteorder",
  "ironrdp-core",
  "ironrdp-pdu",
