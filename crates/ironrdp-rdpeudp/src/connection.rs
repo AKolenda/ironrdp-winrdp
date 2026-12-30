@@ -43,7 +43,6 @@ use crate::pdu::v2_data::{DataBody, DataHeader};
 use crate::pdu::v2_flags::V2Flags;
 use crate::pdu::v2_header::{LOG_WINDOW_SIZE_MAX, V2Header};
 use crate::pdu::{SourceData, SourcePayloadHeader, V1AckOfAcksHeader, V1Datagram, V2Packet};
-use crate::recv_flow::ReceiveFlow;
 use crate::recv_window::RecvWindow;
 use crate::reliability::ReliabilityController;
 use crate::rtt::RttEstimator;
@@ -99,9 +98,6 @@ pub struct ConnectionConfig {
 
     /// log2 of the receive window size (0..=15).
     /// Actual window = `1 << log_window_size`.
-    ///
-    /// On a connection that settles on the MS-RDPEUDP version 1 or 2 framing this is where the window starts: a path
-    /// with a long round trip can earn a larger one.
     pub log_window_size: u8,
 
     /// Upstream MTU (client → server), negotiated during handshake.
@@ -442,8 +438,6 @@ pub struct RdpeudpConnection {
     /// Reusable wire encoding buffer.
     wire_buf: Vec<u8>,
 
-    /// The window version 1/2 datagrams advertise (MS-RDPEUDP 3.1.1.7).
-    v1_receive_flow: ReceiveFlow,
     /// Next `snCoded` for a version 1/2 Source Packet (MS-RDPEUDP 3.1.5.1.4).
     v1_next_coded: u32,
     /// First Source Packet the peer has not confirmed via an AckOfAcks.
@@ -503,8 +497,6 @@ pub struct V1Stats {
     pub out_of_order: u64,
     /// Source Packets rejected beyond the receive window.
     pub window_drops: u64,
-    /// Largest receive window offered to the peer, in datagrams.
-    pub largest_receive_window: u16,
     pub recv_base: u64,
     pub recv_highest: u64,
     pub recv_reorder: usize,
@@ -676,7 +668,6 @@ impl RdpeudpConnection {
         Self {
             side,
             state: State::SynSent,
-            v1_receive_flow: ReceiveFlow::new(config.log_window_size),
             config,
             params: None,
             send_window: None,
@@ -992,34 +983,6 @@ impl RdpeudpConnection {
         }
     }
 
-    /// How many bytes of data the peer may have on its way at once, while the application keeps up.
-    ///
-    /// A caller that buffers received data needs room for this much, and reports what is left with
-    /// [`set_receive_room`](Self::set_receive_room).
-    /// The value can change with every datagram received.
-    pub fn receive_window_bytes(&self) -> usize {
-        let packets = if self.wire_is_v1() {
-            usize::from(self.v1_receive_flow.window())
-        } else {
-            1 << usize::from(self.config.log_window_size)
-        };
-        packets * self.datagram_size()
-    }
-
-    /// Tell the peer, from the next datagram on, how many more bytes of data the application can take.
-    ///
-    /// Without a call, the application is taken to keep up.
-    /// The MS-RDPEUDP2 framing cannot express this, so a connection using it ignores the value.
-    pub fn set_receive_room(&mut self, bytes: usize) {
-        let datagrams = bytes / self.datagram_size();
-        self.v1_receive_flow
-            .set_room(u16::try_from(datagrams).unwrap_or(u16::MAX));
-    }
-
-    fn datagram_size(&self) -> usize {
-        self.mtu().map_or(RDPEUDP2_MTU, usize::from).max(1)
-    }
-
     /// Retrieve the next event for the application layer.
     ///
     /// Returns `None` when there are no more events.
@@ -1129,7 +1092,6 @@ impl RdpeudpConnection {
             duplicates: self.v1_stats.duplicates,
             out_of_order: self.v1_stats.out_of_order,
             window_drops: self.v1_stats.window_drops,
-            largest_receive_window: self.v1_receive_flow.largest_window(),
             recv_base: recv_window.base_seq(),
             recv_highest: recv_window.highest_seq(),
             recv_reorder: recv_window.reorder_buf_len(),
@@ -2663,11 +2625,6 @@ impl RdpeudpConnection {
                 self.pending_events.push_back(Event::DataReceived(chunk));
             }
 
-            let has_gaps = recv_window.reorder_buf_len() != 0;
-            self.v1_receive_flow.on_datagram(now, self.rtt.min_rtt(), has_gaps);
-            // Datagrams sent against a larger window can still be on their way, so what is accepted never shrinks.
-            recv_window.grow_to(self.v1_receive_flow.window());
-
             // Report the first gap promptly. Coalesce further ACKs briefly
             // so short bursts of reordering do not cause a fast retransmit
             // and congestion backoff. Never hold up ordered delivery, a
@@ -2753,7 +2710,7 @@ impl RdpeudpConnection {
 
         let header = FecHeader {
             sn_source_ack: seq::truncate_seq32(recv_window.highest_seq()),
-            receive_window_size: self.v1_receive_flow.advertised(),
+            receive_window_size: 1u16 << u16::from(params.log_window_size),
             flags,
         };
 
@@ -3352,23 +3309,18 @@ mod v1_tests {
     }
 
     fn established(version: u16) -> RdpeudpConnection {
-        established_over(version, config(), 20)
-    }
-
-    /// A connection whose handshake measured a round trip of `rtt_ms`, at `at(rtt_ms)`.
-    fn established_over(version: u16, config: ConnectionConfig, rtt_ms: u64) -> RdpeudpConnection {
-        let mut conn = RdpeudpConnection::connect(config, at(0)).unwrap();
+        let mut conn = RdpeudpConnection::connect(config(), at(0)).unwrap();
         let syn = conn.poll_transmit(at(0)).expect("client SYN");
         let decoded: V1Datagram = decode(&syn.contents).unwrap();
         assert!(decoded.header.flags.contains(V1Flags::SYN));
 
         let mut wire = syn_ack(version);
-        conn.handle_datagram(&mut wire, at(rtt_ms))
+        conn.handle_datagram(&mut wire, at(20))
             .expect("SYN+ACK with an MS-RDPEUDP version is accepted");
         assert_eq!(conn.poll_event(), Some(Event::Connected));
         assert!(conn.is_established());
 
-        let final_ack = conn.poll_transmit(at(rtt_ms)).expect("final ACK");
+        let final_ack = conn.poll_transmit(at(20)).expect("final ACK");
         let decoded: V1Datagram = decode(&final_ack.contents).unwrap();
         assert!(decoded.header.flags.contains(V1Flags::ACK));
         assert_eq!(decoded.header.sn_source_ack, REMOTE_ISN);
@@ -3759,46 +3711,6 @@ mod v1_tests {
         conn.poll_transmit(at(33)).expect("duplicate");
         assert_eq!(conn.poll_event(), Some(Event::DataReceived(b"a".to_vec())));
         assert_eq!(conn.poll_event(), None);
-    }
-
-    // oracle: [MS-RDPEUDP] 3.1.1.7 and 3.1.5.3.3. The advertised window may change with every datagram, and everything
-    // inside a window that was advertised must be accepted.
-    #[test]
-    fn a_long_path_is_offered_and_accepted_a_larger_window() {
-        for version in [1, 2] {
-            let mut conn = established_over(version, config(), 200);
-
-            for offset in 1..=64 {
-                receive_source(&mut conn, offset, b"x", 200);
-            }
-            conn.poll_transmit(at(200)).expect("ACK");
-
-            // One round trip later, 65 is missing. Everything after it has to be held within the window.
-            receive_source(&mut conn, 66, b"x", 400);
-            let ack: V1Datagram = decode(&conn.poll_transmit(at(400)).expect("ACK").contents).unwrap();
-            let window = ack.header.receive_window_size;
-            assert!(64 < window, "version {version}");
-            for offset in 67..=64 + u32::from(window) {
-                receive_source(&mut conn, offset, b"x", 401);
-            }
-            assert_eq!(conn.v1_stats().unwrap().window_drops, 0, "version {version}");
-        }
-    }
-
-    // oracle: [MS-RDPEUDP] 3.1.1.7, "the number of datagrams it can accommodate at any given time".
-    #[test]
-    fn an_application_that_falls_behind_is_offered_only_the_room_left() {
-        let config = ConnectionConfig {
-            log_window_size: 9,
-            ..config()
-        };
-        let mut conn = established_over(2, config, 20);
-        for (offset, room, advertised) in [(1, 100 * 1232, 100), (2, 10_000 * 1232, 512)] {
-            conn.set_receive_room(room);
-            receive_source(&mut conn, offset, b"x", 21);
-            let ack: V1Datagram = decode(&conn.poll_transmit(at(21)).expect("ACK").contents).unwrap();
-            assert_eq!(ack.header.receive_window_size, advertised);
-        }
     }
 
     #[test]

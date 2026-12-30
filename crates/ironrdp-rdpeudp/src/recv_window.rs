@@ -57,7 +57,7 @@ pub(crate) struct RecvWindow {
     /// Out-of-order data buffered by ChannelSeqNum, waiting for gaps to fill.
     reorder_buf: BTreeMap<u64, Vec<u8>>,
 
-    /// Maximum window size: `1 << log_window_size` until [`Self::grow_to`] raises it.
+    /// Maximum window size (1 << log_window_size).
     max_entries: usize,
 }
 
@@ -77,11 +77,6 @@ impl RecvWindow {
             reorder_buf: BTreeMap::new(),
             max_entries,
         }
-    }
-
-    /// Accept packets up to `packets` past the base from now on, if that is more than before.
-    pub(crate) fn grow_to(&mut self, packets: u16) {
-        self.max_entries = self.max_entries.max(usize::from(packets));
     }
 
     /// Process a received data packet.
