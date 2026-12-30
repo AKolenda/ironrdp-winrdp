@@ -88,6 +88,9 @@ WEBAUTHN_COSE_CREDENTIAL_PARAMETERS = "WEBAUTHN_COSE_CREDENTIAL_PARAMETERS"
 
 [default]
 extend-ignore-re = [
+   # H.264 uses ue(v) for unsigned Exp-Golomb values.
+   '\bue\(v\)',
+
    # Ignore false-positives for auth tokens in the following file:
    # - web-client\iron-svelte-client\src\lib\login\login.svelte
    "(?m)let authtoken =\\s+'.+';\\s?$",
