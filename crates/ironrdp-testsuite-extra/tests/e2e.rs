@@ -11739,8 +11739,8 @@ async fn client_recovers_after_the_active_transport_is_interrupted() {
 
 /// What the relay of [`interrupted_session`] does with the client's connections after the first one.
 enum AfterInterruption {
-    /// Nothing listens for this long, as while the server restarts, then connections work again.
-    Away(Duration),
+    /// The server is away for the first retry and back for the second.
+    Away,
     /// The first connection works for a moment, then is closed without a reason.
     Dropped,
     /// The server refuses the sign-in.
@@ -11766,7 +11766,8 @@ async fn interrupted_session(after: AfterInterruption) -> (u32, u32, bool) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let (interrupt, interrupted) = oneshot::channel::<()>();
-        let closes_when_done = matches!(after, AfterInterruption::Away(_));
+        let closes_when_done = matches!(after, AfterInterruption::Away);
+        let (restart, restarted) = oneshot::channel::<TcpListener>();
         let through_gateway = matches!(after, AfterInterruption::RefusedBeforeGateway);
         let server_events = events.clone();
         let relay = tokio::task::spawn_local(async move {
@@ -11780,11 +11781,10 @@ async fn interrupted_session(after: AfterInterruption) -> (u32, u32, bool) {
                     _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
                 }
                 match after {
-                    AfterInterruption::Away(away) => {
+                    AfterInterruption::Away => {
                         drop(listener);
                         drop(client);
-                        tokio::time::sleep(away).await;
-                        listener = TcpListener::bind(address).await.unwrap();
+                        listener = restarted.await.expect("a retry after the refused connection");
                     }
                     AfterInterruption::Dropped => {}
                     AfterInterruption::Refused | AfterInterruption::RefusedBeforeGateway => {
@@ -11876,11 +11876,19 @@ async fn interrupted_session(after: AfterInterruption) -> (u32, u32, bool) {
             }
             shows_graphics(1, (800, 600)).await;
             interrupt.send(()).unwrap();
+            let mut restart = closes_when_done.then_some(restart);
             let (mut attempts, mut resumed) = (0, 0);
             loop {
                 match output_rx.recv().await.expect("the client is running") {
                     RdpOutputEvent::AutoReconnecting { attempt, response, .. } => {
                         attempts = attempt;
+                        // A timer can reopen the listener while the first connection is still pending.
+                        if attempt == 2
+                            && let Some(restart) = restart.take()
+                        {
+                            let listener = TcpListener::bind(address).await.unwrap();
+                            restart.send(listener).unwrap();
+                        }
                         response.send(AutoReconnectDecision::Continue).unwrap();
                     }
                     // Another interruption can come before the server has issued the next cookie.
@@ -11913,7 +11921,7 @@ async fn interrupted_session(after: AfterInterruption) -> (u32, u32, bool) {
 // oracle: mutant that gives up after the first refused connection
 #[tokio::test]
 async fn client_keeps_reconnecting_until_the_server_is_back() {
-    let (attempts, resumed, closed) = interrupted_session(AfterInterruption::Away(Duration::from_millis(1200))).await;
+    let (attempts, resumed, closed) = interrupted_session(AfterInterruption::Away).await;
     assert!(1 < attempts, "the first attempt found no server");
     assert_eq!(resumed, 1);
     assert!(closed);
