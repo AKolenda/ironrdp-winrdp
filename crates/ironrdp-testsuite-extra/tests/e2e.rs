@@ -6381,9 +6381,22 @@ where
     );
     let events = server.event_sender().clone();
     let acceptor = test_tls_identity().make_acceptor().unwrap();
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let udp = tokio::net::UdpSocket::bind(address).await.unwrap();
+    // TCP can pick a loopback port that is unavailable to UDP.
+    let mut retries = 4;
+    let (listener, address, udp) = loop {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        match tokio::net::UdpSocket::bind(address).await {
+            Ok(udp) => break (listener, address, udp),
+            Err(error) => {
+                // Windows can report an exclusive bind as WSAEACCES.
+                let busy = error.kind() == std::io::ErrorKind::AddrInUse
+                    || (cfg!(windows) && error.raw_os_error() == Some(10013));
+                assert!(busy && 0 < retries, "failed to bind UDP at {address}: {error}");
+                retries -= 1;
+            }
+        }
+    };
     let (pass_request, mut request_passes) = tokio::sync::watch::channel(false);
     let pass_request_now = pass_request.subscribe();
     let (client_pdu_tx, client_pdus) = mpsc::unbounded_channel();
