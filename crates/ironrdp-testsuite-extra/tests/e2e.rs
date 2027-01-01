@@ -9993,11 +9993,21 @@ async fn the_final_flush_to_a_client_that_does_not_read_has_a_time_limit() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async move {
+            // Bound both ends so TCP cannot buffer half the queue while the client is idle.
+            let listener = tokio::net::TcpSocket::new_v4().expect("listener socket");
+            listener.set_send_buffer_size(256 * 1024).expect("SO_SNDBUF");
+            listener.bind((Ipv4Addr::LOCALHOST, 0).into()).expect("bind");
+            let listener = listener.listen(1).expect("listen");
+            let server_addr = listener.local_addr().expect("local address");
+            let mut source = ListenerSource {
+                listener,
+                report_peer: true,
+                next_tag: 1,
+            };
             let server_task = tokio::task::spawn_local(async move {
-                let _ = server.run().await;
+                let _ = server.serve(&mut source).await;
             });
             let client = tokio::task::spawn_local(async move {
-                let server_addr = local_addr_of(&ev).await;
                 let socket = tokio::net::TcpSocket::new_v4().expect("socket");
                 socket.set_recv_buffer_size(4096).expect("SO_RCVBUF");
                 let tcp_stream = socket.connect(server_addr).await.expect("TCP connect");
